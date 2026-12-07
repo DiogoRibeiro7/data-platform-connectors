@@ -45,6 +45,9 @@ project, bucket or host names.
 | `mongodb` | `pymongo` 4.x | `MongoDocumentStore`, from its first connection |
 | `duckdb` | `duckdb` 2.x, from 2.0.1 | `AnalyticalEngine` sessions: local DuckDB, and MotherDuck through `analytical.motherduck.settings` |
 | `motherduck` | `duckdb` and `pyarrow` (>=17.0.0) | as `duckdb`, plus Arrow data: `AnalyticalEngine.arrow`, `.stream` and `.register`, and `analytical.motherduck.publication` |
+| `bigquery` | `google-auth` 2.x, `google-cloud-bigquery` 3.x and `pyarrow` (>=17.0.0) | `google.bigquery.default_client`, and `BigQueryAdapter.arrow` (pyarrow); the `google.auth` functions that need google-auth |
+| `gcs` | `google-auth` 2.x, `google-cloud-storage` 2.19 to 3.x | `google.storage.default_client`; the `google.auth` functions that need google-auth |
+| `pubsub` | `google-auth` 2.x, `google-cloud-pubsub` 2.x | `google.pubsub.default_clients`; the `google.auth` functions that need google-auth |
 
 DataExcept is a required dependency: its exceptions (`StorageError`, `DependencyError`,
 `ServiceConnectionError`, `DatabaseConnectionError` and the others the adapters raise) are part
@@ -70,6 +73,16 @@ installed (poetry install --extras motherduck, or analytics)." The message is th
 publication's Arrow table without pyarrow raises `ModuleNotFoundError`, as in the lab, where
 pyarrow is always installed.
 
+The Google modules keep the lab's errors as well: without its client library, an adapter raises
+`data_platform_connectors.google.errors.GcpError` with the command that installs it,
+"google-cloud-bigquery is not installed (poetry install --extras bigquery)", and likewise for
+`gcs` and `pubsub`. A missing google-auth reads "google-auth is not installed (poetry install
+--extras gcp)": the message is the lab's, and this package has no `gcp` extra yet (it comes with
+the Firestore adapter); each of `bigquery`, `gcs` and `pubsub` installs google-auth. Unlike the
+lab's, the `bigquery` extra also installs pyarrow, which `BigQueryAdapter.arrow` needs: the lab
+always has pyarrow through pyiceberg, and google-cloud-bigquery lists it only under its own
+`pandas` and `bqstorage` extras.
+
 The provider settings modules, `vector`, the `providers` modules, `relational.mysql.types` and
 `document.publication` need no extra: they import the standard library and core only, validate
 configuration without opening a connection, and never load a driver. Neither does the Atlas
@@ -78,8 +91,9 @@ Administration API client (`document.mongodb.atlas`), which speaks HTTPS through
 is loaded only when its connector connects, and pyarrow only when Parquet is read. Likewise,
 `analytical.motherduck.publication` plans without an extra and loads pyarrow only to build a
 plan's Arrow table, and `AnalyticalEngine` loads DuckDB only when a session first connects.
-The Google client libraries, which `google.settings` serves, arrive as extras with the
-adapters that need them.
+`google.errors` needs no extra either, and `google.project` none of its own: it sends its
+requests through the transport it is given, which `google.auth.session_transport` builds with
+google-auth. The Google adapters load their client library only when they first build a client.
 
 ## Modules
 
@@ -106,6 +120,12 @@ adapters that need them.
 | `data_platform_connectors.analytical.motherduck.account` | the account behind a MotherDuck token (organisation match, plan, region; no user or organisation IDs), read in a hybrid session, and `require_account`, which refuses a token for another account, and hosted writes on any plan but Lite |
 | `data_platform_connectors.analytical.motherduck.publication` | reconciled publication of one pinned table: a content-addressed `<table>__<Parquet SHA-256[:12]>` table created by one `CREATE TABLE ... AS SELECT` with explicit casts, reconciled in a separate session (schema, row count, key uniqueness, column profile, content SHA-256), then accepted in the `dpl_publications` ledger, with `published`, `reused` or `recovered` receipts; `latest_accepted` and `ledger_rows` read the ledger. The Arrow table needs the `motherduck` extra |
 | `data_platform_connectors.google.settings` | Google Cloud identifiers and policy (never credentials): the project, BigQuery (dataset, location, mode, byte ceiling), Firestore, Workload Identity Federation, inactive future services, and credential-like names in `.env.gcp` |
+| `data_platform_connectors.google.errors` | `GcpError` and `GcpPolicyError`; `sanitise`, `from_http` and `guard` turn any Google failure into an operation, a fixed category, the HTTP status and Google's reason code, never the original message; needs no Google library |
+| `data_platform_connectors.google.auth` | Application Default Credentials: `load_credentials` (refuses service account key files), `classify`, `verify` (reports a refresh and the token's lifetime, never the token) and `session_transport`; needs google-auth |
+| `data_platform_connectors.google.project` | project identity and billing state through the Resource Manager and Cloud Billing REST APIs: `read_project`, `read_billing` and `enforce_billing` ([below](#google-cloud-billing-stays-disabled)) |
+| `data_platform_connectors.google.bigquery` | `BigQueryAdapter`: explicit project, dataset and location, Sandbox refusals before any request, a free dry run before every query, read-only callers limited to `SELECT`, a byte ceiling checked on the estimate and sent as `maximum_bytes_billed`, bound parameters and labelled jobs; `default_client` needs the `bigquery` extra, which also brings the pyarrow that `arrow` needs |
+| `data_platform_connectors.google.storage` | `GcsBlobStore`, core's `BlobStore` over one Cloud Storage bucket, and `open_store`, which refuses while the provider is inactive; `default_client` needs the `gcs` extra |
+| `data_platform_connectors.google.pubsub` | `PubSubEventBroker`, core's `EventBroker` over existing Pub/Sub topics and subscriptions (a message key travels as the `dpl_key` attribute), and `open_broker`, which refuses while the provider is inactive; `default_clients` needs the `pubsub` extra |
 | `data_platform_connectors.parquet` | `read_parquet_rows`: every row of one Parquet file in the column order of a table contract, refusing other column names, another row count and non-finite numbers with core's `PublicationError`; needs the `parquet` extra |
 | `data_platform_connectors.vector` | provider-neutral vector helpers: validation, exact cosine and L2 distances, exact k-nearest neighbours, and deterministic synthetic vectors that are exact in float32 |
 | `data_platform_connectors.providers.registry` | the provider registry a deployment fills: `install_providers`, the `REGISTRATIONS` extension point, the live read-only `PROVIDERS` view, the `registry()` snapshot, and `provider`, `providers_for` and `assess` ([below](#provider-registry)) |
@@ -138,6 +158,16 @@ TiDB settings for the reader role are incomplete or invalid.; missing: TIDB_DATA
 deployment that wants a default sets it once at start-up (the lab will set its own); the default
 is validated exactly like a configured name. With the lab's value set, every output is the lab's
 own; [`tests/test_lab_compatibility.py`](tests/test_lab_compatibility.py) checks both modes.
+
+### Google Cloud billing stays disabled
+
+The Google modules keep the lab's zero-cost policy. `project.read_billing` reads the project's
+actual billing state, and `project.enforce_billing` stops every hosted operation when billing is
+enabled while `GCP_ALLOW_BILLING` is false, and refuses hosted writes, with a warning for reads,
+while the state is unknown; nothing here changes billing settings. Cloud Storage and Pub/Sub need
+billing, so they stay inactive: `storage.open_store` and `pubsub.open_broker` refuse while
+`GCS_BUCKET` or `PUBSUB_TOPIC` is empty, and their adapters are exercised only against fakes. No
+module creates a bucket, a topic or a subscription.
 
 ## Provider registry
 
@@ -204,7 +234,7 @@ Poetry:
 [tool.poetry.dependencies]
 data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.1.0" }
 # or, with drivers as extras (any of s3, kafka, postgresql, parquet, mysql, mongodb, duckdb,
-# motherduck):
+# motherduck, bigquery, gcs, pubsub):
 # data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.1.0", extras = ["s3"] }
 ```
 
@@ -265,10 +295,11 @@ profiles reproduce the public facts and the assessments of the lab's own registr
 that registry (its services and plans as deployed, settings files, spending guards, statuses and
 setting names) describes the lab's deployment and stays there.
 
-Three client identifiers still name the lab, because the lab's tests and the metadata already
-recorded by MongoDB Atlas, MotherDuck and TiDB depend on them: the MongoDB `appname` used when
-`MONGODB_CLUSTER` is unset, the MotherDuck `custom_user_agent` and the PyMySQL `program_name`,
-all `data-platform-lab`, and are kept unchanged. Two messages name lab commands for
+Four identifiers still name the lab, because the lab's tests and the metadata already recorded
+by MongoDB Atlas, MotherDuck, TiDB and BigQuery depend on them: the MongoDB `appname` used when
+`MONGODB_CLUSTER` is unset, the MotherDuck `custom_user_agent`, the PyMySQL `program_name` and
+the `dpl` label of every BigQuery job, all `data-platform-lab`, and are kept unchanged. Two
+messages name lab commands for
 the same reason: the missing-PyMySQL error above, and the publication's refusal when every
 attempt name holds an incomplete table, which asks an administrator to remove the orphans
 "(tidb cleanup)".
@@ -290,6 +321,22 @@ freezes them from the lab's own code at the source commit, with DuckDB and pyarr
 recording stand-ins. The lab's Parquet export of query results (`analytical/export.py`) and the
 MotherDuck capability probes, quota report and command line stay in the lab.
 
+The Google Cloud modules (`google.errors`, `.auth`, `.project`, `.bigquery`, `.storage` and
+`.pubsub`) are copied the same way. Their `import_module` globals (in `google.auth`,
+`google.bigquery`, `google.storage` and `google.pubsub`) are kept, and so are their request
+shapes, error messages and sanitisation; the client libraries are still imported on first use.
+[`tests/test_lab_compatibility_google.py`](tests/test_lab_compatibility_google.py) freezes every
+call they make on recording stand-ins for the Google libraries and REST transports, with every
+outcome: the sanitised errors, credential classification, the Resource Manager and Billing
+requests and the billing decision when billing is enabled, disabled or unknown, BigQuery job
+configurations, labels, dataset and table reports and results, Cloud Storage object names and
+metadata, and the Pub/Sub messages with their `dpl_key` attribute. With google-cloud-bigquery
+installed it also compares the JSON that the real `QueryJobConfig` and `LoadJobConfig` send.
+Three Google messages keep the lab's wording: a missing google-auth names the lab's `gcp` extra
+([above](#extras)), and the refusals of the inactive Cloud Storage and Pub/Sub adapters point to
+`docs/google-cloud.md`, the lab's owner documentation. The lab's other Google modules (Firestore,
+publication, capability probes, quota report, runtime and command line) stay in the lab for now.
+
 ## Development
 
 ```sh
@@ -310,8 +357,8 @@ connects, PyMySQL building a deferred (unconnected) connection from every argume
 connector passes, and pyarrow writing the Parquet files the row reader reads. CI runs the checks
 on Python 3.11 to 3.14 on Linux and on Windows at both ends of that range, builds the wheel and
 sdist, and imports every module from the wheel in a clean environment, once without extras and
-once with each of `s3`, `kafka`, `postgresql`, `parquet`, `mysql`, `mongodb`, `duckdb` and
-`motherduck`.
+once with each of `s3`, `kafka`, `postgresql`, `parquet`, `mysql`, `mongodb`, `duckdb`,
+`motherduck`, `bigquery`, `gcs` and `pubsub`.
 
 The MongoDB store is tested against an in-memory stand-in for PyMongo, and the Atlas client
 against a recording transport. With the `mongodb` extra installed, PyMongo is checked offline
@@ -324,6 +371,12 @@ database shared by a writing and a verifying session, each attached to `example_
 the wheel with the `duckdb` or `motherduck` extra opens a local session and checks that its
 configuration is locked, with `motherduck` it registers a publication's Arrow table in that
 session, and without DuckDB it checks that the engine names the missing driver.
+
+The Google modules are tested against the lab's stand-ins for google-auth, the Google REST APIs
+and google-cloud-bigquery, and against recording Cloud Storage and Pub/Sub clients; no test calls
+a Google API. With the extras installed, the real client libraries are checked offline with
+anonymous credentials. In CI, the wheel with each Google extra builds that extra's client
+offline and refuses the others, naming their extras; with `bigquery`, pyarrow is installed too.
 
 ## Licence
 

@@ -14,14 +14,16 @@ All notable changes to this package are recorded here. Versions follow semantic 
 
 The provider registry and the documented provider profiles, the lab's Parquet row reader and
 MySQL-protocol client and publication, its document publication, MongoDB document store and
-Atlas Administration API client, and its analytical engine and MotherDuck account and
-publication, extracted from `data-platform-lab` at the same source commit (see
+Atlas Administration API client, its analytical engine and MotherDuck account and publication,
+and its Google Cloud clients (errors, credentials, project and billing state, BigQuery, Cloud
+Storage and Pub/Sub), extracted from `data-platform-lab` at the same source commit (see
 [PROVENANCE.md](PROVENANCE.md)). They use `data_platform_core.config.extensions`, core's
 table contract (`data_platform_core.tables`) and its document contract
 (`data_platform_core.documents.contracts`), all new in core 0.2.0, which this package already
 requires, and the MotherDuck account uses core's `Rejected` (`data_platform_core.errors`).
 Core's `tables`, `errors` and `documents.contracts` are identical to the lab's modules at that
 commit, so every publication's `PublicationError` is core's.
+The Cloud Storage and Pub/Sub adapters implement core's `BlobStore` and `EventBroker`.
 
 ### Added
 
@@ -99,6 +101,34 @@ commit, so every publication's `PublicationError` is core's.
 - The dependency boundary test allows `duckdb` only in `analytical.engine`, and `pyarrow` in
   `analytical.motherduck.publication` as well as `parquet`. CI imports every module from the
   wheel with each of the `duckdb` and `motherduck` extras too.
+- Google Cloud (`data_platform_connectors.google`):
+  - `errors`: `GcpError`, `GcpPolicyError` and the sanitisation of Google failures; needs no
+    extra;
+  - `auth`: Application Default Credentials, refusing service account key files;
+  - `project`: project identity, billing state and `enforce_billing`, which keeps billing
+    disabled;
+  - `bigquery`: `BigQueryAdapter`, with Sandbox refusals, dry runs and byte ceilings;
+  - `storage`: `GcsBlobStore`, core's `BlobStore` on Cloud Storage, inactive until a bucket is
+    configured;
+  - `pubsub`: `PubSubEventBroker`, core's `EventBroker` on Pub/Sub, inactive until a topic is
+    configured.
+- The extras `bigquery` (`google-auth >=2.40,<3.0`, `google-cloud-bigquery >=3.30,<4.0` and
+  `pyarrow`), `gcs` (`google-auth`, `google-cloud-storage >=2.19,<4.0`) and `pubsub`
+  (`google-auth`, `google-cloud-pubsub >=2.28,<3.0`), with the lab's constraints. Unlike the
+  lab's, `bigquery` also installs pyarrow, under the `parquet` extra's constraint, because
+  `BigQueryAdapter.arrow` needs it: a deliberate packaging difference, since the lab always has
+  pyarrow through pyiceberg.
+- Byte-equality tests frozen from the lab
+  ([`tests/test_lab_compatibility_google.py`](tests/test_lab_compatibility_google.py)): the
+  sanitised errors, credential classification, the REST requests and the billing decision when
+  billing is enabled, disabled or unknown, BigQuery job configurations, labels, reports and
+  results, Cloud Storage object names and metadata, and Pub/Sub keys, attributes and message
+  bytes; with google-cloud-bigquery installed, the JSON its job configurations send. The lab's
+  Google tests and stand-ins come too, with offline checks of the real client libraries.
+- The dependency boundary test allows `google` only in `google.auth`, `google.bigquery`,
+  `google.storage` and `google.pubsub`, and in each only its own client library, by full name;
+  `google.errors` imports the standard library only. CI imports every module from the wheel
+  with each of the `bigquery`, `gcs` and `pubsub` extras too.
 
 ### Kept from data-platform-lab
 
@@ -120,6 +150,11 @@ commit, so every publication's `PublicationError` is core's.
 - Without DuckDB, the engine raises its own `AnalyticalError` ("DuckDB is not installed (poetry
   install --extras motherduck, or analytics)"), not a `DependencyError`; without pyarrow,
   building a publication's Arrow table raises `ModuleNotFoundError`. Both are the lab's, unchanged.
+- The BigQuery job label `dpl` is `data-platform-lab`, as recorded on the lab's jobs.
+- Without google-auth, the Google modules raise `GcpError`, "google-auth is not installed (poetry
+  install --extras gcp)", naming the lab's `gcp` extra, which this package does not have yet;
+  the refusals of the inactive Cloud Storage and Pub/Sub adapters point to the lab's
+  `docs/google-cloud.md`.
 
 ## [0.1.0] - 2026-12-07
 
