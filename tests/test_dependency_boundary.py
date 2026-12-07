@@ -65,6 +65,7 @@ NO_EXTRA = (
     f"{PACKAGE}.vector",
     f"{PACKAGE}.providers.registry",
     f"{PACKAGE}.providers.documented",
+    f"{PACKAGE}.cli.support",
 )
 """Settings, helper and provider modules that need no extra: the standard library and core only."""
 GOOGLE_IMPORTS = {
@@ -184,6 +185,9 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.relational.tidb.identities",
         f"{PACKAGE}.relational.tidb.capabilities",
         f"{PACKAGE}.relational.tidb.quota",
+        f"{PACKAGE}.cli",
+        f"{PACKAGE}.cli.config",
+        f"{PACKAGE}.cli.tidb",
         *NO_EXTRA,
     } <= modules
 
@@ -256,6 +260,14 @@ def test_the_atlas_client_imports_no_driver() -> None:
 def test_the_tidb_modules_import_no_driver(name: str) -> None:
     """They reach PyMySQL through the MySQL client they are given, never directly."""
     source = (SOURCE_ROOT / "relational" / "tidb" / f"{name}.py").read_text(encoding="utf-8")
+    tops = {name.split(".", 1)[0] for _, name in _imported_names(ast.parse(source))}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
+
+
+@pytest.mark.parametrize("name", ["support", "config", "tidb"])
+def test_the_cli_modules_import_no_driver(name: str) -> None:
+    """They reach PyMySQL through the MySQL client, so importing them loads no driver."""
+    source = (SOURCE_ROOT / "cli" / f"{name}.py").read_text(encoding="utf-8")
     tops = {name.split(".", 1)[0] for _, name in _imported_names(ast.parse(source))}
     assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
 
@@ -404,6 +416,9 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
             f"{PACKAGE}.relational.tidb.quota",
         ),
         ("import pyarrow\n", f"{PACKAGE}.relational.tidb.vector"),
+        ("import pymysql\n", f"{PACKAGE}.cli.tidb"),
+        ("import boto3\n", f"{PACKAGE}.cli.config"),
+        ("import pyarrow\n", f"{PACKAGE}.cli.support"),
     ],
 )
 def test_the_check_refuses_drivers_outside_their_extra_and_relative_imports(

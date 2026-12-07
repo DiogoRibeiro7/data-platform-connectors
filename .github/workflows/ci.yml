@@ -277,6 +277,38 @@ jobs:
               else:
                   raise SystemExit("connected without the mysql extra")
 
+          # The TiDB CLI checks settings without any driver; without PyMySQL, connect exits 3.
+          import contextlib
+          import io
+          import json
+
+          from data_platform_connectors.cli import tidb as tidb_cli
+
+
+          def tidb_command(argv):
+              """Run the TiDB CLI on the reader's settings; return its exit status and report."""
+              output = io.StringIO()
+              status = 0
+              with contextlib.redirect_stdout(output):
+                  try:
+                      tidb_cli.main(argv, environ=tidb_reader_environ)
+                  except SystemExit as error:
+                      status = error.code
+              return status, json.loads(output.getvalue())
+
+
+          tidb_reader_environ = {
+              "TIDB_HOST": "gateway01.example-region-1.prod.aws.tidbcloud.com",
+              "TIDB_DATABASE": "example_db",
+              "TIDB_READER_USER": "Ab12Cd34Ef56Gh7.dpl_reader",
+              "TIDB_READER_PASSWORD": "example-password",
+          }
+          status, report = tidb_command(["check", "--role", "reader"])
+          assert (status, report["status"]) == (0, "valid"), report
+          if extra != "mysql":
+              status, report = tidb_command(["connect", "--role", "reader"])
+              assert status == 3 and "PyMySQL is not installed" in report["error"], report
+
           local_mongodb = resolve_mongodb(
               environ={"MONGODB_URI": "mongodb://localhost:27017/", "MONGODB_DATABASE": "example_db"}
           )

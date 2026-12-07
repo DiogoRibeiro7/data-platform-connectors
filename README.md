@@ -111,6 +111,10 @@ extra of their own and import no driver: they work through the `MySQLClient` the
 only connecting needs the `mysql` extra. Building SQL, generating a password or describing a
 report needs none.
 
+The `cli` modules need no extra either, and the package installs no console script: each CLI is a
+plain `main(argv, environ=...)` that a deployment's own command line calls. `cli.tidb` connects
+through `relational.mysql.client`, so only its connecting commands need `mysql`.
+
 ## Modules
 
 | Module | Contents |
@@ -129,6 +133,9 @@ report needs none.
 | `data_platform_connectors.relational.tidb.identities` | `provision`: the writer and reader identities, `<prefix>.dpl_writer` and `<prefix>.dpl_reader`, created by the administrator with locally generated passwords (`secrets`) that are written to the settings file before the user exists and never printed, and privileges on one database only (writer `SELECT, INSERT, CREATE, ALTER, INDEX`, reader `SELECT`); value-free outcomes and refusals, `generate_password` and `granted_privileges` |
 | `data_platform_connectors.relational.tidb.capabilities` | capability probes over a reader and a writer client (relational SQL, a write the server refuses the reader, JSON, vector functions, storage, search and index, transactions, full-text search and TiFlash) on permanent `dpl_probe_*` tables, `discover`, and `CapabilityReport`, which keeps each capability's documented evidence apart from what the probes observed; `describe()` looks `tidb-starter` up in the provider registry ([below](#tidb-capability-reports-need-a-registered-provider)) |
 | `data_platform_connectors.relational.tidb.quota` | `measure`: the free-tier figures SQL can see (row-storage and columnar-storage estimates, visible connections), each a core `Measurement` with its basis, and request units reported as unknown |
+| `data_platform_connectors.cli.support` | the provider CLIs' shared pieces: the exit codes (`EXIT_CONFIGURATION` 2, `EXIT_DATABASE` 3, `EXIT_REJECTED` 4), `emit` (one JSON document, optionally kept in a file), `add_pin_arguments` (exact catalogue and Parquet pins, whose default `--cache-root` is `DEFAULT_CACHE`, [below](#the-cli-source-cache-has-a-neutral-default)), `install_source_resolver` and `pinned_source`, which resolves pins through the resolver a deployment installs, and `is_large` |
+| `data_platform_connectors.cli.config` | the configuration CLI, `main(argv, environ=...)`: `files`, `check` (a storage role or named settings, never a value), `roles`, and `providers` and `quota` over the provider registry ([below](#the-configuration-and-tidb-clis-read-the-provider-registry)) |
+| `data_platform_connectors.cli.tidb` | the TiDB CLI, `main(argv, environ=...)`: `check`, `connect`, `identities`, `capabilities`, `publish`, `verify`, `tiflash` and `quota`, each printing one value-free JSON document, with the administrator refused in GitHub Actions and exact pins resolved through `cli.support` |
 | `data_platform_connectors.relational.postgresql.neon` | `neon_connection_urls`: the PostgreSQL URLs (`DATABASE_URL_UNPOOLED`, `DATABASE_URL`) from an explicit Neon-generated dotenv file, with errors that never echo a value |
 | `data_platform_connectors.relational.postgresql.run_metadata` | `PostgresRunStore`, core's `RunStore` in PostgreSQL: upserts run snapshots (warnings, errors and extra as JSONB), reads one run or the most recent, and claims a run with a session advisory lock; `connect` needs the `postgresql` extra |
 | `data_platform_connectors.document.mongodb.settings` | MongoDB settings: the connection string built at runtime from canonical parts (or a literal or legacy URI that must agree with them), `client_options()` for `pymongo.MongoClient`, and the Atlas Administration API service account |
@@ -224,6 +231,17 @@ and outcome is the lab's own;
 [`tests/test_lab_compatibility_motherduck.py`](tests/test_lab_compatibility_motherduck.py)
 checks both seeds.
 
+### The CLI source cache has a neutral default
+
+In `data-platform-lab`, the default `--cache-root` of the publishing commands was the lab's
+research cache, `~/.cache/data-platform-lab/research`. Here `cli.support.DEFAULT_CACHE` is
+`~/.cache/data-platform-connectors/sources`. It is a module global that `add_pin_arguments` reads
+every time it adds the pin arguments, so a deployment whose resolver keeps its own cache sets it
+once at start-up (the lab will set its own). The CLIs only pass the path on to the installed
+resolver, which is what reads the cache. With the lab's value set, every output is the lab's own;
+[`tests/test_lab_compatibility_cli_tidb.py`](tests/test_lab_compatibility_cli_tidb.py) runs in
+that mode.
+
 ## Provider registry
 
 `data_platform_core.config.providers` is the provider model: capabilities, evidence, quotas,
@@ -313,9 +331,10 @@ Module globals that the lab's tests patch, such as `object_storage.s3.import_mod
 `relational.mysql.client.import_module`, `parquet.import_module`,
 `document.mongodb.store.import_module` and `document.mongodb.atlas.urlopen`, are kept, and so
 is every error message. The intended behaviour changes are the TiDB default database
-([above](#tidb-has-no-default-database)) and the seeds of the MongoDB and MotherDuck probe
+([above](#tidb-has-no-default-database)), the seeds of the MongoDB and MotherDuck probe
 vectors ([above](#mongodb-probe-vectors-have-a-neutral-seed) and
-[above](#motherduck-probe-vectors-have-a-neutral-seed)). The storage contract is re-exported from
+[above](#motherduck-probe-vectors-have-a-neutral-seed)) and the CLIs' default source cache
+([above](#the-cli-source-cache-has-a-neutral-default)). The storage contract is re-exported from
 core rather than copied, so `data_platform_connectors.object_storage.local.StorageKeyError` *is*
 `data_platform_core.storage.store.StorageKeyError`; the broker and run-store adapters use core's
 `BrokerMessage` and `RunMetadata` directly, and the MySQL publication, the Parquet reader and
@@ -452,6 +471,24 @@ character classes. The refusal for an existing user whose password is not stored
 "rerun with --rotate <role>", an option of the lab's `tidb identities` command, kept unchanged for
 the same reason as the messages above.
 
+The CLI support, the configuration CLI and the TiDB CLI (`cli.support`, `cli.config` and
+`cli.tidb`) are the lab's `publishing/cli_support.py`, `config/cli.py` and `tidb/cli.py`, with only
+their imports and the default cache ([above](#the-cli-source-cache-has-a-neutral-default))
+changed. They stay plain functions, `main(argv, environ=...)` and the command functions, and this
+package installs no console script: the lab's `data-platform-lab config` and
+`data-platform-lab tidb` keep calling them. Their module globals (`cli.tidb.time`,
+`cli.tidb._source`, `cli.support.DEFAULT_CACHE` and the resolver `install_source_resolver` sets)
+stay module globals with the same names, and the `prog` strings, every help text, message,
+refusal and sanitised error, the exit codes, the JSON the commands print and write, and every
+statement the TiDB CLI sends are the lab's bytes:
+[`tests/test_lab_compatibility_cli_tidb.py`](tests/test_lab_compatibility_cli_tidb.py) freezes them
+for representative commands, run against recording stand-ins for PyMySQL, from the same commit
+and on Python 3.11 to 3.14; only argparse's own usage wrapping and choice quoting, which differ
+between Python versions, are normalised. For the same reason the strings that name the lab are
+kept: the `prog` strings `data-platform-lab config` and `data-platform-lab tidb`, the error when
+no resolver is installed ("the data-platform-lab entry point installs one"), and the `--dataset`
+example `gdp-resilience.wdi_observations`.
+
 ### TiDB capability reports need a registered provider
 
 `CapabilityReport.describe()` reads the documented evidence of `tidb-starter` through
@@ -515,6 +552,21 @@ KeyError: "Unknown provider 'bigquery'; known: ."
 A deployment registers its own providers before asking for a report or assessing the quota
 figures, or `providers.documented.BIGQUERY` and `providers.documented.FIRESTORE`, whose evidence
 is `documented` except where they document a capability as `unsupported`.
+
+### The configuration and TiDB CLIs read the provider registry
+
+`cli.config`'s `providers` and `quota` commands, and the choices of its `quota --provider`, read
+the provider registry ([above](#provider-registry)), as the lab's read the lab's registry, in
+which every provider is registered. Here, until a deployment registers its providers, `providers`
+lists none, `quota` assesses nothing and `quota --provider` accepts no value. `cli.tidb`'s
+`capabilities` describes its report through the registry
+([above](#tidb-capability-reports-need-a-registered-provider)), and its `quota` and the quota gate
+of `publish --apply` assess the figures with the registry's `assess`: with no `tidb-starter`
+registered, they raise the registry's `KeyError`, as the lab's would:
+
+```text
+KeyError: "Unknown provider 'tidb-starter' in measurements."
+```
 
 ## Development
 

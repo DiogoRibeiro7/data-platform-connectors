@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from data_platform_core import errors as core_errors
 from data_platform_core import observability as core_observability
 from data_platform_core import tables as core_tables
 from data_platform_core.broker import store as core_broker
@@ -37,6 +38,9 @@ from data_platform_connectors.analytical.motherduck import capabilities as mothe
 from data_platform_connectors.analytical.motherduck import publication as motherduck_publication
 from data_platform_connectors.analytical.motherduck import quota as motherduck_quota
 from data_platform_connectors.analytical.motherduck import settings as motherduck_settings
+from data_platform_connectors.cli import config as cli_config
+from data_platform_connectors.cli import support as cli_support
+from data_platform_connectors.cli import tidb as cli_tidb
 from data_platform_connectors.document import publication
 from data_platform_connectors.document.mongodb import atlas as mongodb_atlas
 from data_platform_connectors.document.mongodb import capabilities as mongodb_capabilities
@@ -576,6 +580,28 @@ def test_the_tidb_modules_use_core_the_registry_and_the_mysql_client() -> None:
     assert vars(tidb_quota)["PROVIDER_ID"] == tidb.PROVIDER_ID == "tidb-starter"
     for name in ("synthetic_vectors", "cosine_distance", "l2_distance", "nearest", "Vector"):
         assert getattr(tidb_vector, name) is getattr(provider_neutral_vector, name), name
+
+
+def test_the_cli_modules_use_core_the_registry_and_the_shared_support() -> None:
+    """Nothing is copied: the model and refusal are core's, lookups the registry's."""
+    assert vars(cli_support)["Rejected"] is core_errors.Rejected
+    assert vars(cli_support)["SourceTable"] is core_tables.SourceTable
+    for name in ("PROVIDERS", "assess", "providers_for"):
+        assert vars(cli_config)[name] is getattr(provider_registry, name), name
+    for name in ("Basis", "Capability", "Measurement"):
+        assert vars(cli_config)[name] is getattr(core_providers, name), name
+    assert vars(cli_tidb)["assess"] is provider_registry.assess
+    assert vars(cli_tidb)["Action"] is core_providers.Action
+    assert vars(cli_tidb)["gate"] is core_providers.gate
+    assert vars(cli_tidb)["Rejected"] is core_errors.Rejected
+    assert vars(cli_tidb)["_source"] is cli_support.pinned_source
+    assert vars(cli_tidb)["_emit"] is cli_support.emit
+    assert vars(cli_tidb)["_pins"] is cli_support.add_pin_arguments
+    assert vars(cli_tidb)["MySQLError"] is mysql_client.MySQLError
+    assert vars(cli_tidb)["resolve_tidb"] is tidb.resolve_tidb
+    assert vars(cli_tidb)["quota"] is tidb_quota
+    assert vars(cli_tidb)["identities"] is tidb_identities
+    assert vars(cli_tidb)["capabilities"] is tidb_capabilities
 
 
 def test_the_document_contract_and_table_are_core_s() -> None:
