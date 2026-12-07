@@ -43,6 +43,6 @@ The settings modules validate configuration without connecting and need no extra
 the provider modules.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = ["__version__"]
