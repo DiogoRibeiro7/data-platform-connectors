@@ -33,6 +33,9 @@ with only their imports changed and the seed of their probe vectors made a modul
 The Google Cloud Firestore adapter, BigQuery publication, capability probes and quota figures
 come from the same source commit too, with only their imports changed, and bring the
 `firestore` and `gcp` extras.
+The lab's CLI support, configuration CLI and TiDB CLI come from the same source commit as plain
+functions, with only their imports and the default source cache changed; they need no new extra
+and install no console script.
 
 ### Added
 
@@ -249,6 +252,30 @@ come from the same source commit too, with only their imports changed, and bring
   `pyarrow` in `google.publication`; `google.capabilities` and `google.quota` import no client
   library. CI imports every module from the wheel with each of the `firestore` and `gcp`
   extras too.
+- Command-line functions (`data_platform_connectors.cli`), the lab's modules with only their
+  imports and the default cache changed:
+  - `support`: the provider CLIs' exit codes, `emit`, `add_pin_arguments`, `is_large`,
+    `install_source_resolver` and `pinned_source`, and the `DEFAULT_CACHE` module global;
+  - `config`: the configuration CLI (`files`, `check`, `roles`, `providers`, `quota`);
+  - `tidb`: the TiDB CLI (`check`, `connect`, `identities`, `capabilities`, `publish`, `verify`,
+    `tiflash`, `quota`).
+  Each CLI is a plain `main(argv, environ=...)`; no console script is installed. None needs an
+  extra; `tidb` connects through `relational.mysql.client`, whose connector needs `mysql`.
+- Byte-equality tests frozen from the lab
+  ([`tests/test_lab_compatibility_cli_tidb.py`](tests/test_lab_compatibility_cli_tidb.py)), in 95
+  cases, on Python 3.11 to 3.14: the `prog` strings, help texts, messages, refusals and sanitised
+  errors, the exit codes, the JSON the commands print and write, and every statement the TiDB CLI
+  sends through a recording stand-in for PyMySQL, with argparse's version-specific usage wrapping
+  and choice quoting normalised.
+- Tests moved from the lab: the TiDB CLI's settings, refusal and exact-pin tests, the
+  configuration CLI's check and catalogue tests, and the CLI support's resolver tests. New: the
+  neutral default cache, read when the pin arguments are added, and the configuration catalogues
+  with no provider registered.
+- The dependency boundary test covers the `cli` modules, which import the standard library, core
+  and this package only (`cli.support` the standard library and core only); the package test
+  checks that they use core's provider model and `Rejected`, the registry's lookups, the shared
+  support and the MySQL client. CI runs the TiDB CLI's `check` from the wheel with every extra,
+  and `connect`, which exits 3 naming PyMySQL, without the `mysql` extra.
 
 ### Differs from data-platform-lab
 
@@ -265,6 +292,11 @@ come from the same source commit too, with only their imports changed, and bring
   `DEFAULT_DATABASE`, and keeps its probe vectors, and every statement and report, byte for
   byte. Another seed changes only the vectors the probes insert and the query vector they rank
   by; in the frozen vector scenarios every probe passes or fails as with the lab's seed.
+- **The CLI source cache has a neutral default.** `cli.support.DEFAULT_CACHE`, the default
+  `--cache-root` of `add_pin_arguments`, is `~/.cache/data-platform-connectors/sources` (the lab's
+  was its research cache, `~/.cache/data-platform-lab/research`). It is a module global read every
+  time the pin arguments are added, so the lab sets its own value at start-up and keeps every
+  default and every call to its resolver byte for byte.
 
 ### Kept from data-platform-lab
 
@@ -329,6 +361,14 @@ come from the same source commit too, with only their imports changed, and bring
 - `CapabilityReport.describe()` looks `bigquery` and `firestore` up in the provider registry:
   with nothing registered it raises the registry's `KeyError`, "Unknown provider 'bigquery';
   known: .". Without pyarrow, `TablePlan.parquet_bytes` lets `ModuleNotFoundError` through.
+- The CLIs' `prog` strings, `data-platform-lab config` and `data-platform-lab tidb`, and every
+  help text and message, including the `--dataset` example `gdp-resilience.wdi_observations` and
+  the error without a resolver, "No source resolver is installed; the data-platform-lab entry
+  point installs one."
+- The configuration CLI's `providers` and `quota`, the choices of `quota --provider`, and the TiDB
+  CLI's `capabilities`, `quota` and quota gate read the provider registry, as the lab's read the
+  lab's. Until a deployment registers its providers, `providers` lists none and `quota` assesses
+  nothing, and the TiDB commands raise the registry's `KeyError` for `tidb-starter`.
 
 ## [0.1.0] - 2026-12-07
 
