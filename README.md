@@ -48,6 +48,8 @@ project, bucket or host names.
 | `bigquery` | `google-auth` 2.x, `google-cloud-bigquery` 3.x and `pyarrow` (>=17.0.0) | `google.bigquery.default_client`, and `BigQueryAdapter.arrow` (pyarrow); the `google.auth` functions that need google-auth |
 | `gcs` | `google-auth` 2.x, `google-cloud-storage` 2.19 to 3.x | `google.storage.default_client`; the `google.auth` functions that need google-auth |
 | `pubsub` | `google-auth` 2.x, `google-cloud-pubsub` 2.x | `google.pubsub.default_clients`; the `google.auth` functions that need google-auth |
+| `firestore` | `google-auth` 2.x, `google-cloud-firestore` 2.x, from 2.20 | `google.firestore.default_client`, and so a `FirestoreAdapter` that builds its own client; the `google.auth` functions that need google-auth |
+| `gcp` | `google-auth`, `google-cloud-bigquery`, `google-cloud-firestore` and `pyarrow` (>=17.0.0), the lab's extra for its two active Google services | everything `bigquery` and `firestore` cover, and so `google.publication` end to end: Firestore for its ledger and pyarrow for `TablePlan.parquet_bytes` |
 
 DataExcept is a required dependency: its exceptions (`StorageError`, `DependencyError`,
 `ServiceConnectionError`, `DatabaseConnectionError` and the others the adapters raise) are part
@@ -77,12 +79,13 @@ pyarrow is always installed, and so does the capability probes' local-to-remote 
 The Google modules keep the lab's errors as well: without its client library, an adapter raises
 `data_platform_connectors.google.errors.GcpError` with the command that installs it,
 "google-cloud-bigquery is not installed (poetry install --extras bigquery)", and likewise for
-`gcs` and `pubsub`. A missing google-auth reads "google-auth is not installed (poetry install
---extras gcp)": the message is the lab's, and this package has no `gcp` extra yet (it comes with
-the Firestore adapter); each of `bigquery`, `gcs` and `pubsub` installs google-auth. Unlike the
-lab's, the `bigquery` extra also installs pyarrow, which `BigQueryAdapter.arrow` needs: the lab
-always has pyarrow through pyiceberg, and google-cloud-bigquery lists it only under its own
-`pandas` and `bqstorage` extras.
+`firestore`, `gcs` and `pubsub`. A missing google-auth reads "google-auth is not installed
+(poetry install --extras gcp)": the message is the lab's, and names the `gcp` extra, which
+installs google-auth with BigQuery, Firestore and pyarrow; each of `bigquery`, `firestore`, `gcs`
+and `pubsub` installs google-auth too. Unlike the lab's, the `bigquery` extra also installs
+pyarrow, which `BigQueryAdapter.arrow` needs: the lab always has pyarrow through pyiceberg, and
+google-cloud-bigquery lists it only under its own `pandas` and `bqstorage` extras. Without
+pyarrow, `TablePlan.parquet_bytes` lets the `ModuleNotFoundError` through, as in the lab.
 
 The provider settings modules, `vector`, the `providers` modules, `relational.mysql.types` and
 `document.publication` need no extra: they import the standard library and core only, validate
@@ -99,6 +102,9 @@ plan's Arrow table, `analytical.motherduck.capabilities` loads it only in its jo
 `google.errors` needs no extra either, and `google.project` none of its own: it sends its
 requests through the transport it is given, which `google.auth.session_transport` builds with
 google-auth. The Google adapters load their client library only when they first build a client.
+`google.capabilities` and `google.quota` need no extra of their own either: they reach BigQuery,
+Firestore and Cloud Monitoring only through the adapters and the transport they are given, and
+`google.publication` plans without an extra and loads pyarrow only to write a plan's Parquet.
 
 The TiDB modules (`relational.tidb.vector`, `.identities`, `.capabilities` and `.quota`) need no
 extra of their own and import no driver: they work through the `MySQLClient` they are given, so
@@ -144,6 +150,10 @@ report needs none.
 | `data_platform_connectors.google.bigquery` | `BigQueryAdapter`: explicit project, dataset and location, Sandbox refusals before any request, a free dry run before every query, read-only callers limited to `SELECT`, a byte ceiling checked on the estimate and sent as `maximum_bytes_billed`, bound parameters and labelled jobs; `default_client` needs the `bigquery` extra, which also brings the pyarrow that `arrow` needs |
 | `data_platform_connectors.google.storage` | `GcsBlobStore`, core's `BlobStore` over one Cloud Storage bucket, and `open_store`, which refuses while the provider is inactive; `default_client` needs the `gcs` extra |
 | `data_platform_connectors.google.pubsub` | `PubSubEventBroker`, core's `EventBroker` over existing Pub/Sub topics and subscriptions (a message key travels as the `dpl_key` attribute), and `open_broker`, which refuses while the provider is inactive; `default_clients` needs the `pubsub` extra |
+| `data_platform_connectors.google.firestore` | `FirestoreAdapter`, a `DocumentSink` over one Firestore Native database: document IDs that are the SHA-256 of the key-derived `_id`, Firestore's size and nesting limits checked before a write, the collection's contract recorded in `dpl_contracts` and enforced by the client, idempotent `set` writes in atomic batches (`PartialWriteError` counts what committed), bounded queries with cursor pages, aggregations, transactions, and the database's metadata from the Admin API; `default_client` needs the `firestore` extra |
+| `data_platform_connectors.google.publication` | one pinned Parquet table published to BigQuery: `TablePlan` (the table `<name>__<Parquet SHA-256[:12]>`, its schema, labels and JSON description), `publish` (one `WRITE_EMPTY` load job, verified through a separate client, labelled, and accepted once in Firestore's `dpl_bigquery_publications`; an expired table is never recreated), `reverify` and `ledger_entries`. The Parquet needs pyarrow |
+| `data_platform_connectors.google.capabilities` | `bigquery_probes` (queries on literals and metadata only) and `firestore_probes` (read-only, or with `write_probes` three documents written, paged, incremented in transactions and deleted), each probe `verified`, `refused`, `failed` or `skipped`; `CapabilityReport`, whose `describe()` sets each outcome beside the registered providers' documented evidence ([below](#google-capability-reports-need-registered-providers)) |
+| `data_platform_connectors.google.quota` | `bigquery_measurements` (lifetime storage and this month's billed bytes from metadata calls) and `firestore_measurements` (daily operations and storage from Cloud Monitoring, storage estimated from the platform's own documents when Monitoring requires billing), as core `Measurement`s with their basis, a figure that cannot be read unknown, never zero; `projected` adds a planned figure |
 | `data_platform_connectors.parquet` | `read_parquet_rows`: every row of one Parquet file in the column order of a table contract, refusing other column names, another row count and non-finite numbers with core's `PublicationError`; needs the `parquet` extra |
 | `data_platform_connectors.vector` | provider-neutral vector helpers: validation, exact cosine and L2 distances, exact k-nearest neighbours, and deterministic synthetic vectors that are exact in float32 |
 | `data_platform_connectors.providers.registry` | the provider registry a deployment fills: `install_providers`, the `REGISTRATIONS` extension point, the live read-only `PROVIDERS` view, the `registry()` snapshot, and `provider`, `providers_for` and `assess` ([below](#provider-registry)) |
@@ -279,7 +289,7 @@ Poetry:
 [tool.poetry.dependencies]
 data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.1.0" }
 # or, with drivers as extras (any of s3, kafka, postgresql, parquet, mysql, mongodb, duckdb,
-# motherduck, bigquery, gcs, pubsub):
+# motherduck, bigquery, firestore, gcp, gcs, pubsub):
 # data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.1.0", extras = ["s3"] }
 ```
 
@@ -404,8 +414,32 @@ metadata, and the Pub/Sub messages with their `dpl_key` attribute. With google-c
 installed it also compares the JSON that the real `QueryJobConfig` and `LoadJobConfig` send.
 Three Google messages keep the lab's wording: a missing google-auth names the lab's `gcp` extra
 ([above](#extras)), and the refusals of the inactive Cloud Storage and Pub/Sub adapters point to
-`docs/google-cloud.md`, the lab's owner documentation. The lab's other Google modules (Firestore,
-publication, capability probes, quota report, runtime and command line) stay in the lab for now.
+`docs/google-cloud.md`, the lab's owner documentation.
+
+The Firestore adapter, BigQuery publication, capability probes and quota figures
+(`google.firestore`, `.publication`, `.capabilities` and `.quota`) are copied the same way, with
+`SourceTable`, `PublicationError`, `canonical_sha256` and the provider model from core and
+`provider` from the registry. Their module globals (`google.firestore.import_module` and `time`,
+`google.publication.import_module`, `google.capabilities.time` and `uuid`, and
+`google.quota.ZoneInfo`) are kept, and so are the document IDs and size rules, every Firestore
+request and its contract and ledger documents, the BigQuery load job, verification queries,
+labels and JSON description, the plans, receipts and refusals, the probe queries and documents,
+the reports, the Monitoring requests and the quota `Measurement`s:
+[`tests/test_lab_compatibility_google_publication.py`](tests/test_lab_compatibility_google_publication.py)
+freezes them from the lab's own code at the source commit, against recording stand-ins for
+google-cloud-firestore, google-cloud-bigquery, pyarrow and the REST transport, with the
+registry holding the documented profiles, a deployment's verified providers, one of them or
+nothing, and the gate's decision over the measured figures. Three more values name the lab and
+are kept for the same reason as the identifiers below: the `enforced_by` field of every
+Firestore contract document and the `publisher` of every BigQuery table description, both
+`data-platform-lab`, and the text the full-text search probe searches, `'data platform lab'`.
+A skipped Firestore write probe still reads "needs --write-probes", an option of the lab's
+`gcp capabilities` command. `firestore.OPERATORS` keeps the lab's spellings of the two array
+operators, `array-contains` and `array-contains-any`, which google-cloud-firestore refuses with
+its own `ValueError` (it spells them with underscores); nothing in either package filters with
+them. The write probe commits its batch outside `errors.guard`, as in the lab, so a failure
+there leaves `firestore_probes` as the client library's own exception, unsanitised. The runtime
+and the `gcp` command line, with the quota gate that fails closed, stay in the lab.
 
 The TiDB vector, identity, capability and quota modules are the lab's as well, with only their
 imports changed. Their vector literals and statements and the float32 packing, the identity user
@@ -465,6 +499,23 @@ A deployment registers its own `motherduck` provider before asking for a report,
 `providers.documented.MOTHERDUCK`, whose evidence is `documented` except for the document
 store, which it documents as `unsupported`.
 
+### Google capability reports need registered providers
+
+`CapabilityReport.describe()` sets each probe's outcome beside the documented evidence of
+`bigquery` and `firestore`, the services its results name, read through
+`providers.registry.provider`, as the lab's report read the lab's registry. The probes,
+`CapabilityReport.outcome` and the quota measurements need no registry, but until a deployment
+registers both providers, `describe()` raises the registry's `KeyError`, the lab's lookup error,
+for the first one missing:
+
+```text
+KeyError: "Unknown provider 'bigquery'; known: ."
+```
+
+A deployment registers its own providers before asking for a report or assessing the quota
+figures, or `providers.documented.BIGQUERY` and `providers.documented.FIRESTORE`, whose evidence
+is `documented` except where they document a capability as `unsupported`.
+
 ## Development
 
 ```sh
@@ -486,7 +537,7 @@ connector passes, and pyarrow writing the Parquet files the row reader reads. CI
 on Python 3.11 to 3.14 on Linux and on Windows at both ends of that range, builds the wheel and
 sdist, and imports every module from the wheel in a clean environment, once without extras and
 once with each of `s3`, `kafka`, `postgresql`, `parquet`, `mysql`, `mongodb`, `duckdb`,
-`motherduck`, `bigquery`, `gcs` and `pubsub`.
+`motherduck`, `bigquery`, `firestore`, `gcp`, `gcs` and `pubsub`.
 
 The MongoDB store, the capability probes and the quota figures are tested against an
 in-memory stand-in for PyMongo, and the Atlas client against a recording transport. With the
@@ -504,11 +555,13 @@ the wheel with the `duckdb` or `motherduck` extra opens a local session and chec
 configuration is locked, with `motherduck` it registers a publication's Arrow table in that
 session, and without DuckDB it checks that the engine names the missing driver.
 
-The Google modules are tested against the lab's stand-ins for google-auth, the Google REST APIs
-and google-cloud-bigquery, and against recording Cloud Storage and Pub/Sub clients; no test calls
-a Google API. With the extras installed, the real client libraries are checked offline with
-anonymous credentials. In CI, the wheel with each Google extra builds that extra's client
-offline and refuses the others, naming their extras; with `bigquery`, pyarrow is installed too.
+The Google modules are tested against the lab's stand-ins for google-auth, the Google REST APIs,
+google-cloud-bigquery and google-cloud-firestore, and against recording Cloud Storage and Pub/Sub
+clients; no test calls a Google API. With the extras installed, the real client libraries are
+checked offline with anonymous credentials. In CI, the wheel with each Google extra builds that
+extra's clients offline and refuses the others, naming their extras; with `bigquery` and `gcp`,
+pyarrow is installed too. The capability reports and quota assessments run with `bigquery` and
+`firestore` registered through `install_providers`.
 
 The TiDB modules are tested the same way: identity provisioning against a fake administrator and
 a temporary settings file, the probes and quota figures against recording stand-ins, and

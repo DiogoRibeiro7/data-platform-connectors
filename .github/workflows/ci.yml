@@ -142,7 +142,7 @@ jobs:
           }
           drivers |= {"pymongo", "bson", "gridfs"}  # the mongodb extra
           drivers |= {"duckdb"}  # the duckdb and motherduck extras; pyarrow is above
-          drivers |= {"google", "grpc"}  # the bigquery, gcs and pubsub extras
+          drivers |= {"google", "grpc"}  # the Google extras
           assert not loaded & drivers, "a module imported a driver eagerly"
 
           from dataexcept import DatabaseConnectionError, DependencyError
@@ -221,8 +221,8 @@ jobs:
                   "psycopg is required for PostgreSQL metadata storage",
               )
 
-          if extra in {"parquet", "motherduck", "bigquery"}:
-              # pyarrow (in all three extras) writes a file that the row reader reads back, in
+          if extra in {"parquet", "motherduck", "bigquery", "gcp"}:
+              # pyarrow (in all four extras) writes a file that the row reader reads back, in
               # contract order.
               import pathlib
               import tempfile
@@ -328,7 +328,7 @@ jobs:
                   raise SystemExit("queried without DuckDB")
 
           # A publication plan needs no driver; its Arrow table needs pyarrow (parquet,
-          # motherduck or bigquery).
+          # motherduck, bigquery or gcp).
           source = SourceTable(
               dataset_id="example.table",
               name="example_table",
@@ -340,7 +340,7 @@ jobs:
           )
           plan = TablePlan.build(source, "example_db", "main")
           assert plan.table == "example_table__dddddddddddd"
-          if extra in {"parquet", "motherduck", "bigquery"}:
+          if extra in {"parquet", "motherduck", "bigquery", "gcp"}:
               # pyarrow alone builds the table; registering it needs DuckDB as well.
               table = plan.arrow_table()
               assert [str(field.type) for field in table.schema] == ["int64", "string"]
@@ -360,13 +360,19 @@ jobs:
           # Google Cloud: one client library per extra, each with google-auth. With its extra, an
           # adapter builds its client with anonymous credentials (offline: nothing is sent); without
           # it, the adapter refuses with a GcpError naming the extra.
-          from data_platform_connectors.google import auth, bigquery, pubsub, storage
+          from data_platform_connectors.google import auth, bigquery, firestore, pubsub, storage
+          from data_platform_connectors.google import publication as google_publication
           from data_platform_connectors.google.errors import GcpError
-          from data_platform_connectors.google.settings import BigQuerySettings, GcpProject
+          from data_platform_connectors.google.settings import (
+              BigQuerySettings,
+              FirestoreSettings,
+              GcpProject,
+          )
 
           project = GcpProject("example-project-1", "123456789012", "adc", False)
           settings = BigQuerySettings(project, "example_dataset", "US", "sandbox", 10485760)
-          google_extras = {"bigquery", "gcs", "pubsub"}
+          database = FirestoreSettings(project, "(default)", "nam5")
+          google_extras = {"bigquery", "firestore", "gcp", "gcs", "pubsub"}
 
 
           def google_refused(factory, message):
@@ -390,7 +396,7 @@ jobs:
               for factory in (lambda: auth.load_credentials(project), auth.default_request):
                   google_refused(factory, "google-auth is not installed (poetry install --extras gcp)")
 
-          if extra == "bigquery":
+          if extra in {"bigquery", "gcp"}:
               # The client is pinned to the configured project and location; pyarrow (above) is what
               # BigQueryAdapter.arrow needs.
               client = bigquery.default_client(settings, adc)
@@ -398,6 +404,30 @@ jobs:
               client.close()
           else:
               google_refused(lambda: bigquery.default_client(settings, adc), "--extras bigquery)")
+
+          if extra in {"firestore", "gcp"}:
+              # The client is pinned to the configured project and database.
+              client = firestore.default_client(database, adc)
+              assert client.project == "example-project-1"
+              database_path = "projects/example-project-1/databases/(default)"
+              assert client._database_string == database_path, client._database_string
+              client.close()
+          else:
+              google_refused(lambda: firestore.default_client(database, adc), "--extras firestore)")
+
+          # The BigQuery publication's plan needs no library; its Parquet needs pyarrow and, as in
+          # the lab, without it the import error itself comes through.
+          google_plan = google_publication.TablePlan.build(source, settings)
+          assert google_plan.describe()["table"] == "example_table__dddddddddddd"
+          if extra in {"parquet", "motherduck", "bigquery", "gcp"}:
+              assert google_plan.parquet_bytes()[:4] == b"PAR1"
+          else:
+              try:
+                  google_plan.parquet_bytes()
+              except ModuleNotFoundError:
+                  pass
+              else:
+                  raise SystemExit("wrote Parquet without pyarrow")
 
           if extra == "gcs":
               client = storage.default_client(project, adc)
@@ -428,6 +458,8 @@ jobs:
               "duckdb": {"duckdb"},
               "motherduck": {"duckdb", "pyarrow"},
               "bigquery": {"google-cloud-bigquery", "pyarrow"},
+              "firestore": {"google-cloud-firestore"},
+              "gcp": {"google-cloud-bigquery", "google-cloud-firestore", "pyarrow"},
               "gcs": {"google-cloud-storage"},
               "pubsub": {"google-cloud-pubsub"},
           }
@@ -436,7 +468,8 @@ jobs:
           else:
               assert required | extras[extra] <= third_party, sorted(third_party)
               others = set().union(*(names for name, names in extras.items() if name != extra))
-              others -= extras[extra]  # duckdb belongs to two extras, pyarrow to three
+              others -= extras[extra]  # duckdb and the BigQuery and Firestore libraries belong to
+              # two extras, pyarrow to four
               assert not others & third_party, sorted(others & third_party)
           # google-auth comes with every Google extra, and with nothing else.
           assert ("google-auth" in third_party) == (extra in google_extras), sorted(third_party)
@@ -526,6 +559,20 @@ jobs:
           "$RUNNER_TEMP/pubsub/bin/python" -m pip install --quiet "$(ls dist/*.whl)[pubsub]"
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/pubsub/bin/python" -I import_check.py pubsub
+
+      - name: Install the wheel with the firestore extra and import every module
+        run: |
+          python -m venv "$RUNNER_TEMP/firestore"
+          "$RUNNER_TEMP/firestore/bin/python" -m pip install --quiet "$(ls dist/*.whl)[firestore]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/firestore/bin/python" -I import_check.py firestore
+
+      - name: Install the wheel with the gcp extra and import every module
+        run: |
+          python -m venv "$RUNNER_TEMP/gcp"
+          "$RUNNER_TEMP/gcp/bin/python" -m pip install --quiet "$(ls dist/*.whl)[gcp]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/gcp/bin/python" -I import_check.py gcp
 
       - name: Upload the distributions
         if: matrix.python-version == '3.11'

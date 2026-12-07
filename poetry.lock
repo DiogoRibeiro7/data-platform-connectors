@@ -116,7 +116,7 @@ description = "Python package for providing Mozilla's CA Bundle."
 optional = true
 python-versions = ">=3.7"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\""
 files = [
     {file = "certifi-2026.11.20-py3-none-any.whl", hash = "sha256:7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f"},
     {file = "certifi-2026.11.20.tar.gz", hash = "sha256:af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e"},
@@ -129,7 +129,7 @@ description = "Foreign Function Interface for Python calling C code."
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "(extra == \"bigquery\" or extra == \"gcs\" or extra == \"pubsub\") and platform_python_implementation != \"PyPy\""
+markers = "(extra == \"bigquery\" or extra == \"firestore\" or extra == \"gcp\" or extra == \"gcs\" or extra == \"pubsub\") and platform_python_implementation != \"PyPy\""
 files = [
     {file = "cffi-2.1.1-cp310-cp310-macosx_10_15_x86_64.whl", hash = "sha256:baed1e86cc735622097354b9d1281406caf42ff42a886d29faa8e8d1630333be"},
     {file = "cffi-2.1.1-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:ca82be1a1d406ecfe1d25dc16cb33488e5a16bf4438c9fb590484ea29d92478b"},
@@ -243,7 +243,7 @@ description = "The Real First Universal Charset Detector. Open, modern and activ
 optional = true
 python-versions = ">=3.7"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\""
 files = [
     {file = "charset_normalizer-3.5.3-cp310-cp310-macosx_10_9_universal2.whl", hash = "sha256:885f202d6e4e2298bea9802ffc6d8c7dc45394199a8dd9e1492f05fe32dce311"},
     {file = "charset_normalizer-3.5.3-cp310-cp310-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:b6dad86d938104f9d43404029e5fc8392f82762d171933be4f192a6008bffa53"},
@@ -502,7 +502,7 @@ description = "cryptography is a package which provides cryptographic recipes an
 optional = true
 python-versions = "!=3.9.0,!=3.9.1,>=3.9"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"gcs\" or extra == \"pubsub\""
+markers = "extra == \"bigquery\" or extra == \"firestore\" or extra == \"gcp\" or extra == \"gcs\" or extra == \"pubsub\""
 files = [
     {file = "cryptography-51.0.1-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:bd30acaa76c9f3a0037cb2a9250558bf207b98b9fc97dc1322654986f8a789c2"},
     {file = "cryptography-51.0.1-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:51cc4746ce08b4c6eb6d923e2951e020f4caf4f42a9859a9e24a6fa9ca448536"},
@@ -663,7 +663,7 @@ description = "Google API client core library"
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\""
 files = [
     {file = "google_api_core-2.45.0-py3-none-any.whl", hash = "sha256:9dd9d05baaa141d95a09eb99b30922fd8de5e43c2a9531cf4b501d1201339188"},
     {file = "google_api_core-2.45.0.tar.gz", hash = "sha256:d965b90fc29e1f8cd84a6e4af2154fd008dd6d74b5fd322e02c6b858cfcac355"},
@@ -698,7 +698,7 @@ description = "Google Authentication Library"
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"gcs\" or extra == \"pubsub\""
+markers = "extra == \"bigquery\" or extra == \"firestore\" or extra == \"gcp\" or extra == \"gcs\" or extra == \"pubsub\""
 files = [
     {file = "google_auth-2.63.3-py3-none-any.whl", hash = "sha256:20de3285321a509e1497a5bc7e75f35f0bce0fe47f751345b1d2a929d79ea6f0"},
     {file = "google_auth-2.63.3.tar.gz", hash = "sha256:88963208be0f9c55f54dd7901cbad9c99665be28ef8876a943a8fbaa4e540a4c"},
@@ -730,7 +730,7 @@ description = "Google BigQuery API client library"
 optional = true
 python-versions = ">=3.11"
 groups = ["main"]
-markers = "extra == \"bigquery\""
+markers = "extra == \"bigquery\" or extra == \"gcp\""
 files = [
     {file = "google_cloud_bigquery-3.47.1-py3-none-any.whl", hash = "sha256:f1affd88fa5822674af9f20a36ded054d693e0973e34fba142ff4dd9917be7c0"},
     {file = "google_cloud_bigquery-3.47.1.tar.gz", hash = "sha256:b8ff7ecdb16a3897fceaa972b164ee772a303442fb413e65703ce8d378e54db2"},
@@ -764,7 +764,7 @@ description = "Google Cloud API client core library"
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"gcs\""
 files = [
     {file = "google_cloud_core-2.8.0-py3-none-any.whl", hash = "sha256:e235b0952f7ffe7b9c71a4cf96b506d9cfb557e22557c412f0df9b7068b5d007"},
     {file = "google_cloud_core-2.8.0.tar.gz", hash = "sha256:365f8e4518ae81c8101b8dea5fc1c32a960badedb8b511f19db2843cbbd285d2"},
@@ -776,6 +776,30 @@ google-auth = ">=2.14.1,!=2.24.0,!=2.25.0,<3.0.0"
 
 [package.extras]
 grpc = ["grpcio (>=1.59.0,<2.0.0)", "grpcio (>=1.75.1,<2.0.0) ; python_version >= \"3.14\"", "grpcio-status (>=1.59.0,<2.0.0)", "grpcio-status (>=1.75.1,<2.0.0) ; python_version >= \"3.14\""]
+
+[[package]]
+name = "google-cloud-firestore"
+version = "2.34.2"
+description = "Google Cloud Firestore API client library"
+optional = true
+python-versions = ">=3.10"
+groups = ["main"]
+markers = "extra == \"firestore\" or extra == \"gcp\""
+files = [
+    {file = "google_cloud_firestore-2.34.2-py3-none-any.whl", hash = "sha256:d3e0f9a17fab7265b6f3964c58a6862205b0ccfeed297495e260eff0121b4ded"},
+    {file = "google_cloud_firestore-2.34.2.tar.gz", hash = "sha256:22cea1fe9fbc772ab6d329be97f37e1873de9fe0dbde37732c172ca114c6e1b1"},
+]
+
+[package.dependencies]
+google-api-core = {version = ">=2.28.0,<3.0.0", extras = ["grpc"]}
+google-auth = ">=2.14.1,!=2.24.0,!=2.25.0,<3.0.0"
+google-cloud-core = ">=2.0.0,<3.0.0"
+grpcio = [
+    {version = ">=1.59.0,<2.0.0"},
+    {version = ">=1.75.1,<2.0.0", markers = "python_version >= \"3.14\""},
+]
+proto-plus = ">=1.26.1,<2.0.0"
+protobuf = ">=6.33.5,<8.0.0"
 
 [[package]]
 name = "google-cloud-pubsub"
@@ -844,7 +868,7 @@ description = "A python wrapper of the C library 'Google CRC32C'"
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"gcs\""
 files = [
     {file = "google_crc32c-1.9.1-cp310-cp310-macosx_12_0_arm64.whl", hash = "sha256:bb16ce3181521d2cf92336f6b44b09992d787754afb396fab632cb6444bba2a6"},
     {file = "google_crc32c-1.9.1-cp310-cp310-macosx_12_0_x86_64.whl", hash = "sha256:7aec1e68eeb330607d596a39034b18d116f37313346260d0c4bd9f73fc0bcd15"},
@@ -886,7 +910,7 @@ description = "Utilities for Google Media Downloads and Resumable Uploads"
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"gcs\""
 files = [
     {file = "google_resumable_media-2.11.0-py3-none-any.whl", hash = "sha256:f43d15e6a7f818f762eaead0f369c551f8275a4179c9d6225d0d259f49b87b5d"},
     {file = "google_resumable_media-2.11.0.tar.gz", hash = "sha256:febd83686752799661b4de575f0b993c5c25c349a5362556fc4d7be164056a37"},
@@ -906,7 +930,7 @@ description = "Common protobufs used in Google APIs"
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\""
 files = [
     {file = "googleapis_common_protos-1.76.0-py3-none-any.whl", hash = "sha256:59e13344a9f3651aa201a03e2bee815a3bf43a4baf1f9ff8a9b62a840ce25fac"},
     {file = "googleapis_common_protos-1.76.0.tar.gz", hash = "sha256:71db0e44a1d4c2dd024ebad44ca67129cc1e2892e4861df466764749d5ef8642"},
@@ -944,7 +968,7 @@ description = "HTTP/2-based RPC framework"
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "python_version == \"3.14\" and (extra == \"bigquery\" or extra == \"pubsub\") or extra == \"pubsub\" or extra == \"bigquery\""
+markers = "python_version == \"3.14\" and (extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\") or extra == \"pubsub\" or extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\""
 files = [
     {file = "grpcio-1.86.0-cp310-cp310-linux_armv7l.whl", hash = "sha256:8eaa374e482c2f46cea30a1c53e46697d2ade19290fa6632956203d8f7ccd501"},
     {file = "grpcio-1.86.0-cp310-cp310-macosx_11_0_universal2.whl", hash = "sha256:34bda042fee510e7fc30c4c7b4e817cba2e75cad47f6ab007595289c36ad1638"},
@@ -1022,7 +1046,7 @@ description = "Status proto mapping for gRPC"
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"pubsub\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\""
 files = [
     {file = "grpcio_status-1.86.0-py3-none-any.whl", hash = "sha256:e3610b6908dd5e691dd1fc208124974d584be573db427fb59f374954289c10ef"},
     {file = "grpcio_status-1.86.0.tar.gz", hash = "sha256:a7d261bb492c9a27ba6b9e2eacaade019e7420b16c4bf8bf26ad1235e786bc60"},
@@ -1040,7 +1064,7 @@ description = "Internationalized Domain Names in Applications (IDNA)"
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\""
 files = [
     {file = "idna-3.21-py3-none-any.whl", hash = "sha256:387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7"},
     {file = "idna-3.21.tar.gz", hash = "sha256:13c8b14853c5c336eaab526f3390817e9c8fcd8fa175abdd1a7480a5c94f99cb"},
@@ -1306,7 +1330,7 @@ description = "OpenTelemetry Python API"
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\""
 files = [
     {file = "opentelemetry_api-1.46.1-py3-none-any.whl", hash = "sha256:d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5"},
     {file = "opentelemetry_api-1.46.1.tar.gz", hash = "sha256:070965952c8c5c5fe4784b19c1a413aaa9d4f9e0651bc3cbac4aa8a74888acd9"},
@@ -1364,7 +1388,7 @@ files = [
     {file = "packaging-26.4-py3-none-any.whl", hash = "sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"},
     {file = "packaging-26.4.tar.gz", hash = "sha256:c4b671c41ddb9bf26e543c37723610d28fb6bf7affc4da17cf048d419d2c062a"},
 ]
-markers = {main = "extra == \"bigquery\""}
+markers = {main = "extra == \"bigquery\" or extra == \"gcp\""}
 
 [[package]]
 name = "pathspec"
@@ -1402,7 +1426,7 @@ description = "Beautiful, Pythonic protocol buffers"
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\""
 files = [
     {file = "proto_plus-1.29.0-py3-none-any.whl", hash = "sha256:8acd070469a7aaf43f440b022ef9757c8cac1a9f866e933f59ae98669ddc6c8b"},
     {file = "proto_plus-1.29.0.tar.gz", hash = "sha256:cfb4e62ad7e13dd18f346cabbda00cab39930d36a05791fd81ddb074d6ee884f"},
@@ -1421,7 +1445,7 @@ description = ""
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\""
 files = [
     {file = "protobuf-7.36.2-cp310-abi3-macosx_10_9_universal2.whl", hash = "sha256:cbc70b17ee27e28894c7fee8bb04be1abead49e936bc70eb60052531eee2079e"},
     {file = "protobuf-7.36.2-cp310-abi3-manylinux2014_aarch64.whl", hash = "sha256:e11e1f0180583a2af89db6a2ecd9e8dc40aa6d2988ca175bfd0e6d12ea72d74e"},
@@ -1543,7 +1567,7 @@ description = "Python library for Apache Arrow"
 optional = true
 python-versions = ">=3.11"
 groups = ["main"]
-markers = "extra == \"parquet\" or extra == \"motherduck\" or extra == \"bigquery\""
+markers = "extra == \"parquet\" or extra == \"motherduck\" or extra == \"bigquery\" or extra == \"gcp\""
 files = [
     {file = "pyarrow-26.0.1-cp311-cp311-macosx_12_0_arm64.whl", hash = "sha256:9a62748f6b1f9f438706f0307acbb26e6a15010ea58f202c9d2725bc6eac0871"},
     {file = "pyarrow-26.0.1-cp311-cp311-macosx_12_0_x86_64.whl", hash = "sha256:0187cbe6558cb158e148dd7b779f59cab6104163d148d808d04f293dc897b7ec"},
@@ -1604,7 +1628,7 @@ description = "Pure-Python implementation of ASN.1 types and DER/BER/CER codecs 
 optional = true
 python-versions = ">=3.8"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"gcs\" or extra == \"pubsub\""
+markers = "extra == \"bigquery\" or extra == \"firestore\" or extra == \"gcp\" or extra == \"gcs\" or extra == \"pubsub\""
 files = [
     {file = "pyasn1-0.6.5-py3-none-any.whl", hash = "sha256:4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587"},
     {file = "pyasn1-0.6.5.tar.gz", hash = "sha256:6b11616a6bcf3a40e635f082bb232fa57b5e0dd7f517bd7ddd69ec3794508a47"},
@@ -1617,7 +1641,7 @@ description = "A collection of ASN.1-based protocols modules"
 optional = true
 python-versions = ">=3.8"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"gcs\" or extra == \"pubsub\""
+markers = "extra == \"bigquery\" or extra == \"firestore\" or extra == \"gcp\" or extra == \"gcs\" or extra == \"pubsub\""
 files = [
     {file = "pyasn1_modules-0.4.2-py3-none-any.whl", hash = "sha256:29253a9207ce32b64c3ac6600edc75368f98473906e8fd1043bd6b5b1de2c14a"},
     {file = "pyasn1_modules-0.4.2.tar.gz", hash = "sha256:677091de870a80aae844b1ca6134f54652fa2c8c5a52aa396440ac3106e941e6"},
@@ -1633,7 +1657,7 @@ description = "C parser in Python"
 optional = true
 python-versions = ">=3.11"
 groups = ["main"]
-markers = "(extra == \"bigquery\" or extra == \"gcs\" or extra == \"pubsub\") and platform_python_implementation != \"PyPy\" and implementation_name != \"PyPy\""
+markers = "(extra == \"bigquery\" or extra == \"firestore\" or extra == \"gcp\" or extra == \"gcs\" or extra == \"pubsub\") and platform_python_implementation != \"PyPy\" and implementation_name != \"PyPy\""
 files = [
     {file = "pycparser-3.12-py3-none-any.whl", hash = "sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e"},
     {file = "pycparser-3.12.tar.gz", hash = "sha256:f03387877eab82ce01bbdfd0ba7252ee55a90b1c708d5129e2ce915475cf1db6"},
@@ -1795,7 +1819,7 @@ description = "Extensions to the standard Python datetime module"
 optional = true
 python-versions = "!=3.0.*,!=3.1.*,!=3.2.*,>=2.7"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"s3\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"s3\""
 files = [
     {file = "python-dateutil-2.9.0.post0.tar.gz", hash = "sha256:37dd54208da7e1cd875388217d5e00ebd4179249f90fb72437e91a35459a0ad3"},
     {file = "python_dateutil-2.9.0.post0-py2.py3-none-any.whl", hash = "sha256:a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427"},
@@ -1811,7 +1835,7 @@ description = "Python HTTP for Humans."
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\""
 files = [
     {file = "requests-2.34.2-py3-none-any.whl", hash = "sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0"},
     {file = "requests-2.34.2.tar.gz", hash = "sha256:f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed"},
@@ -1881,7 +1905,7 @@ description = "Python 2 and 3 compatibility utilities"
 optional = true
 python-versions = "!=3.0.*,!=3.1.*,!=3.2.*,>=2.7"
 groups = ["main"]
-markers = "extra == \"bigquery\" or extra == \"s3\""
+markers = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"s3\""
 files = [
     {file = "six-1.17.0-py2.py3-none-any.whl", hash = "sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274"},
     {file = "six-1.17.0.tar.gz", hash = "sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81"},
@@ -1898,7 +1922,7 @@ files = [
     {file = "typing_extensions-4.16.0-py3-none-any.whl", hash = "sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8"},
     {file = "typing_extensions-4.16.0.tar.gz", hash = "sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5"},
 ]
-markers = {main = "extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\" or (extra == \"postgresql\" or extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\") and python_version < \"3.13\""}
+markers = {main = "extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\" or (extra == \"postgresql\" or extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\") and python_version < \"3.13\""}
 
 [[package]]
 name = "tzdata"
@@ -1920,7 +1944,7 @@ description = "HTTP library with thread-safe connection pooling, file post, and 
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
-markers = "extra == \"s3\" or extra == \"bigquery\" or extra == \"pubsub\" or extra == \"gcs\""
+markers = "extra == \"s3\" or extra == \"bigquery\" or extra == \"gcp\" or extra == \"firestore\" or extra == \"pubsub\" or extra == \"gcs\""
 files = [
     {file = "urllib3-2.8.0-py3-none-any.whl", hash = "sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3"},
     {file = "urllib3-2.8.0.tar.gz", hash = "sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63"},
@@ -1935,6 +1959,8 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 [extras]
 bigquery = ["google-auth", "google-cloud-bigquery", "pyarrow"]
 duckdb = ["duckdb"]
+firestore = ["google-auth", "google-cloud-firestore"]
+gcp = ["google-auth", "google-cloud-bigquery", "google-cloud-firestore", "pyarrow"]
 gcs = ["google-auth", "google-cloud-storage"]
 kafka = ["confluent-kafka"]
 mongodb = ["pymongo"]
@@ -1948,4 +1974,4 @@ s3 = ["boto3"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.15"
-content-hash = "86e68eacf54081745c33d7586e16a1fef97e6c4db271190a3d69a3420dcfd2cc"
+content-hash = "20faf86816d825b323cb2d7182d76214a4cd176060d697bfba94b53129a72105"

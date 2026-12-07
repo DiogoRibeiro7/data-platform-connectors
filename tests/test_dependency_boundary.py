@@ -31,13 +31,17 @@ OPTIONAL_IMPORTS = {
             f"{PACKAGE}.parquet",
             f"{PACKAGE}.analytical.motherduck.publication",
             f"{PACKAGE}.analytical.motherduck.capabilities",
+            f"{PACKAGE}.google.publication",
         }
     ),
     "pymysql": frozenset({f"{PACKAGE}.relational.mysql.client"}),
     "pymongo": frozenset({f"{PACKAGE}.document.mongodb.store"}),
     "duckdb": frozenset({f"{PACKAGE}.analytical.engine"}),
     "google": frozenset(
-        {f"{PACKAGE}.google.{name}" for name in ("auth", "bigquery", "storage", "pubsub")}
+        {
+            f"{PACKAGE}.google.{name}"
+            for name in ("auth", "bigquery", "firestore", "storage", "pubsub")
+        }
     ),
 }
 """Third-party top-level packages allowed only in the named modules (optional extras)."""
@@ -66,10 +70,14 @@ NO_EXTRA = (
 GOOGLE_IMPORTS = {
     f"{PACKAGE}.google.auth": frozenset({"google.auth", "google.auth.transport.requests"}),
     f"{PACKAGE}.google.bigquery": frozenset({"google.cloud.bigquery"}),
+    f"{PACKAGE}.google.firestore": frozenset({"google.cloud.firestore"}),
     f"{PACKAGE}.google.storage": frozenset({"google.cloud.storage"}),
     f"{PACKAGE}.google.pubsub": frozenset({"google.cloud.pubsub_v1"}),
     f"{PACKAGE}.google.errors": frozenset(),
     f"{PACKAGE}.google.project": frozenset(),
+    f"{PACKAGE}.google.publication": frozenset(),
+    f"{PACKAGE}.google.capabilities": frozenset(),
+    f"{PACKAGE}.google.quota": frozenset(),
 }
 """The Google packages each Google module imports, by full name: its own extra's library only."""
 
@@ -161,6 +169,10 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.google.project",
         f"{PACKAGE}.google.pubsub",
         f"{PACKAGE}.google.storage",
+        f"{PACKAGE}.google.firestore",
+        f"{PACKAGE}.google.publication",
+        f"{PACKAGE}.google.capabilities",
+        f"{PACKAGE}.google.quota",
         f"{PACKAGE}.streaming",
         f"{PACKAGE}.streaming.kafka",
         f"{PACKAGE}.providers",
@@ -258,6 +270,32 @@ def test_the_mongodb_capability_and_quota_modules_import_no_driver(name: str) ->
     assert f"{PACKAGE}.document.mongodb.store" in names
 
 
+@pytest.mark.parametrize("name", ["capabilities", "quota"])
+def test_the_google_capability_and_quota_modules_import_no_client_library(name: str) -> None:
+    """They reach BigQuery and Firestore through the adapters they are given."""
+    source = (SOURCE_ROOT / "google" / f"{name}.py").read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    tops = {name.split(".", 1)[0] for name in names}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
+    assert {f"{PACKAGE}.google.bigquery", f"{PACKAGE}.google.firestore"} <= names
+
+
+def test_the_bigquery_publication_imports_pyarrow_only() -> None:
+    """It loads pyarrow to write Parquet, and reaches Google through the two adapters."""
+    source = (SOURCE_ROOT / "google" / "publication.py").read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    tops = {name.split(".", 1)[0] for name in names}
+    allowed = {*sys.stdlib_module_names, "data_platform_core", PACKAGE, "pyarrow"}
+    assert tops <= allowed, sorted(tops)
+    assert {"pyarrow", "pyarrow.parquet", f"{PACKAGE}.google.bigquery"} <= names
+
+
+def test_the_scan_sees_the_dynamic_firestore_import() -> None:
+    source = (SOURCE_ROOT / "google" / "firestore.py").read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    assert {"google.cloud.firestore", f"{PACKAGE}.document.publication"} <= names
+
+
 @pytest.mark.parametrize("path", _sources(), ids=_module_name)
 def test_module_imports_only_what_its_layer_allows(path: Path) -> None:
     source = path.read_text(encoding="utf-8")
@@ -345,6 +383,16 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
         ("from google.cloud import pubsub_v1\n", f"{PACKAGE}.google"),
         ("import grpc\n", f"{PACKAGE}.google.pubsub"),
         ("import pyarrow\n", f"{PACKAGE}.google.bigquery"),
+        ("import google.cloud.firestore\n", f"{PACKAGE}.google.capabilities"),
+        ("from google.cloud import bigquery\n", f"{PACKAGE}.google.quota"),
+        ("from google.cloud import firestore\n", f"{PACKAGE}.google.publication"),
+        ("import pyarrow\n", f"{PACKAGE}.google.firestore"),
+        ("import grpc\n", f"{PACKAGE}.google.firestore"),
+        ("import pyarrow\n", f"{PACKAGE}.google.quota"),
+        (
+            "import importlib\nimportlib.import_module('pyarrow.parquet')\n",
+            f"{PACKAGE}.google.capabilities",
+        ),
         (
             "import importlib\nimportlib.import_module('google.cloud.storage')\n",
             f"{PACKAGE}.object_storage.s3",
@@ -389,6 +437,8 @@ def test_the_check_allows_the_standard_library_core_dataexcept_and_the_declared_
         ("pymongo", f"{PACKAGE}.document.mongodb.store"),
         ("google.auth", f"{PACKAGE}.google.auth"),
         ("google.cloud.bigquery", f"{PACKAGE}.google.bigquery"),
+        ("google.cloud.firestore", f"{PACKAGE}.google.firestore"),
+        ("pyarrow.parquet", f"{PACKAGE}.google.publication"),
         ("google.cloud.storage", f"{PACKAGE}.google.storage"),
         ("google.cloud.pubsub_v1", f"{PACKAGE}.google.pubsub"),
     ],

@@ -2,9 +2,8 @@
 
 Every identifier is an obvious placeholder: no real project, project number, service account,
 workload identity pool or location. The stand-ins for google-auth, the Google REST APIs and
-google-cloud-bigquery implement only what the adapters call, record every request, and never
-need credentials or the Google libraries. The Firestore stand-ins join this module with the
-Firestore adapter.
+google-cloud-bigquery and google-cloud-firestore implement only what the adapters call, record
+every request, and never need credentials or the Google libraries.
 """
 
 from __future__ import annotations
@@ -13,7 +12,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 TOKEN = "ya29.fake-access-token-never-printed"
@@ -471,3 +470,193 @@ class FakeBigQueryClient:
 
     def close(self) -> None:
         self.closed = True
+
+
+# Firestore ------------------------------------------------------------------------------
+
+
+class FieldFilter:
+    def __init__(self, field_path: str, op_string: str, value: object) -> None:
+        self.field_path = field_path
+        self.op_string = op_string
+        self.value = value
+
+
+_OPERATIONS: dict[str, Callable[[Any, Any], bool]] = {
+    "==": lambda a, b: a == b,
+    "!=": lambda a, b: a != b,
+    "<": lambda a, b: a is not None and a < b,
+    "<=": lambda a, b: a is not None and a <= b,
+    ">": lambda a, b: a is not None and a > b,
+    ">=": lambda a, b: a is not None and a >= b,
+    "in": lambda a, b: a in b,
+}
+
+
+class FakeFirestoreModule:
+    FieldFilter = FieldFilter
+
+    class Query:
+        ASCENDING = "ASCENDING"
+        DESCENDING = "DESCENDING"
+
+    @staticmethod
+    def transactional(function: Callable[[Any], Any]) -> Callable[[Any], Any]:
+        def run(transaction: Any) -> Any:
+            result = function(transaction)
+            transaction.commit()
+            return result
+
+        return run
+
+
+class Snapshot:
+    def __init__(self, identifier: str, data: dict[str, object] | None) -> None:
+        self.id = identifier
+        self.exists = data is not None
+        self._data = data
+
+    def to_dict(self) -> dict[str, object] | None:
+        return None if self._data is None else dict(self._data)
+
+
+class FakeFirestoreClient:
+    def __init__(self) -> None:
+        self.store: dict[str, dict[str, dict[str, object]]] = {}
+        self.reads = 0
+        self.writes = 0
+        self.fail_commit_at: int | None = None  # 1-based batch commit number that fails
+        self.commits = 0
+        self.closed = False
+
+    def collection(self, path: str) -> _Query:
+        return _Query(self, path)
+
+    def collections(self) -> list[Any]:
+        roots = sorted({path.split("/")[0] for path, docs in self.store.items() if docs})
+        return [type("Ref", (), {"id": name})() for name in roots if "/" not in name]
+
+    def batch(self) -> _Batch:
+        return _Batch(self)
+
+    def transaction(self) -> _Batch:
+        return _Batch(self)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@dataclass
+class _Query:
+    client: FakeFirestoreClient
+    path: str
+    filters: tuple[FieldFilter, ...] = ()
+    ordering: tuple[str, str] | None = None
+    limit_to: int | None = None
+    after: Snapshot | None = None
+
+    def document(self, identifier: str) -> _Document:
+        return _Document(self.client, self.path, identifier)
+
+    def where(self, *, filter: FieldFilter) -> _Query:
+        return _Query(self.client, self.path, (*self.filters, filter), self.ordering, self.limit_to)
+
+    def order_by(self, field_path: str, direction: str = "ASCENDING") -> _Query:
+        return _Query(self.client, self.path, self.filters, (field_path, direction), self.limit_to)
+
+    def limit(self, count: int) -> _Query:
+        return _Query(self.client, self.path, self.filters, self.ordering, count, self.after)
+
+    def start_after(self, snapshot: Snapshot) -> _Query:
+        return _Query(self.client, self.path, self.filters, self.ordering, self.limit_to, snapshot)
+
+    def _matching(self) -> list[tuple[str, dict[str, object]]]:
+        items = sorted(self.client.store.get(self.path, {}).items())
+        for item in self.filters:
+            compare = _OPERATIONS[item.op_string]
+            items = [
+                (key, data) for key, data in items if compare(data.get(item.field_path), item.value)
+            ]
+        if self.ordering is not None:
+            name, direction = self.ordering
+            items = [(key, data) for key, data in items if name in data]
+            items.sort(key=lambda pair: cast(Any, pair[1][name]), reverse=direction == "DESCENDING")
+        if self.after is not None:
+            keys = [key for key, _ in items]
+            items = items[keys.index(self.after.id) + 1 :] if self.after.id in keys else []
+        return items
+
+    def get(self) -> list[Snapshot]:
+        items = self._matching()
+        if self.limit_to is not None:
+            items = items[: self.limit_to]
+        self.client.reads += max(1, len(items))
+        return [Snapshot(key, dict(data)) for key, data in items]
+
+    def count(self, alias: str = "count") -> _Aggregation:
+        return _Aggregation(lambda: float(len(self._matching())))
+
+    def sum(self, field_path: str, alias: str = "sum") -> _Aggregation:
+        def total() -> float:
+            return sum(float(cast(Any, d.get(field_path, 0))) for _, d in self._matching())
+
+        return _Aggregation(total)
+
+    def avg(self, field_path: str, alias: str = "avg") -> _Aggregation:
+        def average() -> float:
+            matching = [d[field_path] for _, d in self._matching() if field_path in d]
+            values = [float(cast(Any, value)) for value in matching]
+            return sum(values) / len(values)
+
+        return _Aggregation(average)
+
+
+@dataclass
+class _Aggregation:
+    compute: Callable[[], float]
+
+    def get(self) -> list[list[Any]]:
+        return [[type("AggregationResult", (), {"value": self.compute()})()]]
+
+
+@dataclass
+class _Document:
+    client: FakeFirestoreClient
+    path: str
+    identifier: str
+
+    def get(self, transaction: object | None = None) -> Snapshot:
+        self.client.reads += 1
+        found = self.client.store.get(self.path, {}).get(self.identifier)
+        return Snapshot(self.identifier, None if found is None else dict(found))
+
+    def set(self, data: Mapping[str, object], merge: bool = False) -> None:
+        documents = self.client.store.setdefault(self.path, {})
+        current = documents.get(self.identifier, {}) if merge else {}
+        documents[self.identifier] = {**current, **dict(data)}
+        self.client.writes += 1
+
+    def create(self, data: Mapping[str, object]) -> None:
+        if self.identifier in self.client.store.get(self.path, {}):
+            raise named_error("Conflict", "Document already exists: projects/x", code=409)
+        self.set(data)
+
+    def delete(self) -> None:
+        self.client.store.get(self.path, {}).pop(self.identifier, None)
+
+
+class _Batch:
+    def __init__(self, client: FakeFirestoreClient) -> None:
+        self.client = client
+        self.pending: list[tuple[_Document, dict[str, object], bool]] = []
+
+    def set(self, reference: _Document, data: Mapping[str, object], merge: bool = False) -> None:
+        self.pending.append((reference, dict(data), merge))
+
+    def commit(self) -> None:
+        self.client.commits += 1
+        if self.client.fail_commit_at == self.client.commits:
+            raise named_error("ServiceUnavailable", "The service is unavailable", code=503)
+        for reference, data, merge in self.pending:
+            reference.set(data, merge=merge)
+        self.pending.clear()
