@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "data-platform-connectors"
-version = "0.1.0"
+version = "0.2.0"
 description = "Database and storage adapters for the data platform; every driver is an optional extra."
 authors = []
 readme = "README.md"

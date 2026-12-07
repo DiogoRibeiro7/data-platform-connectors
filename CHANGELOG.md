@@ -5,19 +5,15 @@ All notable changes to this package are recorded here. Versions follow semantic 
 
 ## [Unreleased]
 
-### Fixed
-
-- `relational.mysql.client.is_read_only_statement` reads the rest of an `EXPLAIN`, `DESCRIBE` or
-  `DESC` statement when its words are separated by tabs or newlines, not only spaces. Before, such
-  a statement was checked as if nothing followed the first word, so `EXPLAIN	DELETE	FROM	t`
-  and its `ANALYZE` form were accepted as reads. The same fix is in data-platform-lab.
+## [0.2.0] - 2026-12-07
 
 The provider registry and the documented provider profiles, the lab's Parquet row reader and
 MySQL-protocol client and publication, its document publication, MongoDB document store,
 Atlas Administration API client, MongoDB capability probes and quota figures, its analytical
 engine and MotherDuck account and publication, and its Google Cloud clients (errors,
 credentials, project and billing state, BigQuery, Cloud Storage and Pub/Sub), extracted from
-`data-platform-lab` at the same source commit (see [PROVENANCE.md](PROVENANCE.md)). They use
+`data-platform-lab` at the same source commit as 0.1.0, `d8ad4d5`
+(see [PROVENANCE.md](PROVENANCE.md)). They use
 `data_platform_core.config.extensions`, core's table contract (`data_platform_core.tables`) and
 its document contract (`data_platform_core.documents.contracts`), all new in core 0.2.0, which
 this package already requires, and the MotherDuck account uses core's `Rejected`
@@ -359,6 +355,13 @@ they need no new extra and install no console script.
   registry's `assess`, the shared support and the `google` modules. CI runs `gcp check` from the
   wheel with every extra, and `gcp auth`, which exits 3 naming google-auth, without a Google
   extra.
+
+### Fixed
+
+- `relational.mysql.client.is_read_only_statement` reads the rest of an `EXPLAIN`, `DESCRIBE` or
+  `DESC` statement when its words are separated by tabs or newlines, not only spaces. Before, such
+  a statement was checked as if nothing followed the first word, so `EXPLAIN	DELETE	FROM	t`
+  and its `ANALYZE` form were accepted as reads. The same fix is in data-platform-lab.
 
 ### Differs from data-platform-lab
 

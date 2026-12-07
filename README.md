@@ -332,17 +332,17 @@ Poetry:
 
 ```toml
 [tool.poetry.dependencies]
-data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.1.0" }
+data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.2.0" }
 # or, with drivers as extras (any of s3, kafka, postgresql, parquet, mysql, mongodb, duckdb,
 # motherduck, bigquery, firestore, gcp, gcs, pubsub):
-# data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.1.0", extras = ["s3"] }
+# data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.2.0", extras = ["s3"] }
 ```
 
 pip:
 
 ```sh
-pip install "data-platform-connectors @ git+https://github.com/DiogoRibeiro7/data-platform-connectors.git@v0.1.0"
-pip install "data-platform-connectors[s3,postgresql] @ git+https://github.com/DiogoRibeiro7/data-platform-connectors.git@v0.1.0"
+pip install "data-platform-connectors @ git+https://github.com/DiogoRibeiro7/data-platform-connectors.git@v0.2.0"
+pip install "data-platform-connectors[s3,postgresql] @ git+https://github.com/DiogoRibeiro7/data-platform-connectors.git@v0.2.0"
 ```
 
 Python 3.11 to 3.14.
