@@ -30,6 +30,9 @@ with only their imports changed; they need no new extra.
 The MotherDuck capability probes and quota figures come from the same source commit as well,
 with only their imports changed and the seed of their probe vectors made a module global
 (below); they need no new extra.
+The Google Cloud Firestore adapter, BigQuery publication, capability probes and quota figures
+come from the same source commit too, with only their imports changed, and bring the
+`firestore` and `gcp` extras.
 
 ### Added
 
@@ -208,6 +211,44 @@ with only their imports changed and the seed of their probe vectors made a modul
 - The dependency boundary test covers the four TiDB modules, which import the standard library,
   core and this package only, and the package test checks that they use core's provider model and
   dotenv, the registry's `provider` and the MySQL client.
+- Google Cloud, continued (`data_platform_connectors.google`), the lab's modules with only their
+  imports changed:
+  - `firestore`: `FirestoreAdapter`, a `DocumentSink` on one Firestore Native database, with
+    `document_id`, Firestore's size rules (`value_size`, `document_size`,
+    `estimated_storage`), `Page`, `PartialWriteError`, `DocumentRejectedError` and
+    `default_client`, which needs the new `firestore` extra;
+  - `publication`: `TablePlan`, `publish`, `verify`, `accepted`, `reverify`, `ledger_entries`,
+    `Receipt` and `ExpiredPublicationError`: one pinned table loaded into BigQuery, verified
+    through a separate client and accepted once in Firestore's `dpl_bigquery_publications`;
+  - `capabilities`: `bigquery_probes`, `firestore_probes`, `ProbeResult`, `ProbeMismatchError`
+    and `CapabilityReport`, whose `describe()` looks `bigquery` and `firestore` up in the
+    provider registry;
+  - `quota`: `bigquery_measurements`, `firestore_measurements`, `estimated_platform_storage`,
+    `projected`, `month_start` and `pacific_midnight`, as core `Measurement`s.
+- The extras `firestore` (`google-auth`, `google-cloud-firestore >=2.20,<3.0`, the lab's
+  constraint) and `gcp` (`google-auth`, `google-cloud-bigquery`, `google-cloud-firestore` and
+  `pyarrow`), the lab's extra for its two active services; like `bigquery`, and unlike the lab's,
+  `gcp` installs pyarrow, which the publication's Parquet needs.
+- Byte-equality tests frozen from the lab
+  ([`tests/test_lab_compatibility_google_publication.py`](tests/test_lab_compatibility_google_publication.py)),
+  in 159 cases, against recording stand-ins for google-cloud-firestore, google-cloud-bigquery,
+  pyarrow and the REST transport: document IDs and sizes, every Firestore request and failure,
+  the database checks, the BigQuery load job, verification queries, labels and JSON
+  description, publication plans, receipts and refusals for each failing gate, the capability
+  probes and reports with the registry holding the documented profiles, a deployment's verified
+  providers, one of them or nothing, the quota `Measurement`s from metadata and Cloud
+  Monitoring (paged, refused for billing, estimated, without time-zone data), and `assess` and
+  `gate` over them with the documented profiles registered.
+- Tests moved from the lab: its Firestore and BigQuery publication tests
+  (`tests/test_google_firestore.py`, `tests/test_google_publication.py`), the capability and
+  quota tests of its `gcp` command that need no project (`tests/test_google_capabilities.py`),
+  and its Firestore stand-ins (`tests/gcp_fakes.py`). New: reports without registered providers
+  and with the documented profiles, the documented quotas gating the figures, and the
+  `firestore` extra checked offline with anonymous credentials.
+- The dependency boundary test allows `google.cloud.firestore` only in `google.firestore` and
+  `pyarrow` in `google.publication`; `google.capabilities` and `google.quota` import no client
+  library. CI imports every module from the wheel with each of the `firestore` and `gcp`
+  extras too.
 
 ### Differs from data-platform-lab
 
@@ -265,7 +306,7 @@ with only their imports changed and the seed of their probe vectors made a modul
   `ModuleNotFoundError` through, after `discover` has dropped the probe tables.
 - The BigQuery job label `dpl` is `data-platform-lab`, as recorded on the lab's jobs.
 - Without google-auth, the Google modules raise `GcpError`, "google-auth is not installed (poetry
-  install --extras gcp)", naming the lab's `gcp` extra, which this package does not have yet;
+  install --extras gcp)", naming the lab's `gcp` extra, which this package now has too;
   the refusals of the inactive Cloud Storage and Pub/Sub adapters point to the lab's
   `docs/google-cloud.md`.
 - `CapabilityReport.describe()` looks `tidb-starter` up in the provider registry, as the lab's
@@ -276,6 +317,18 @@ with only their imports changed and the seed of their probe vectors made a modul
   the reader's refused `dpl_probe_reader_denied` is never created.
 - Every TiDB message is unchanged, including the identity refusal that advises "rerun with
   --rotate <role>", an option of the lab's `tidb identities` command.
+- Every Firestore contract document records `"enforced_by": "data-platform-lab"`, every BigQuery
+  table description names `"publisher": "data-platform-lab"`, and the full-text search probe
+  searches `'data platform lab'`; a skipped Firestore write probe reads "needs --write-probes",
+  an option of the lab's `gcp capabilities` command.
+- `firestore.OPERATORS` spells two array operators `array-contains` and `array-contains-any`;
+  google-cloud-firestore spells them with underscores and refuses these with its own
+  `ValueError` before any request. Neither package filters with them.
+- The Firestore write probe commits its batch outside `errors.guard`, so a failure there leaves
+  `firestore_probes` as the client library's exception, unsanitised.
+- `CapabilityReport.describe()` looks `bigquery` and `firestore` up in the provider registry:
+  with nothing registered it raises the registry's `KeyError`, "Unknown provider 'bigquery';
+  known: .". Without pyarrow, `TablePlan.parquet_bytes` lets `ModuleNotFoundError` through.
 
 ## [0.1.0] - 2026-12-07
 

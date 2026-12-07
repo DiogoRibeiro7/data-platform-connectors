@@ -14,13 +14,18 @@ from typing import Any
 
 import pytest
 
-from data_platform_connectors.google import auth, bigquery, pubsub, storage
+from data_platform_connectors.google import auth, bigquery, firestore, pubsub, storage
 from data_platform_connectors.google.auth import CredentialKind
 from data_platform_connectors.google.errors import GcpPolicyError
-from data_platform_connectors.google.settings import BigQuerySettings, GcpProject
+from data_platform_connectors.google.settings import (
+    BigQuerySettings,
+    FirestoreSettings,
+    GcpProject,
+)
 
 PROJECT = GcpProject("example-project-1", "123456789012", "adc", False)
 SETTINGS = BigQuerySettings(PROJECT, "example_dataset", "US", "sandbox", 10_485_760)
+FIRESTORE_SETTINGS = FirestoreSettings(PROJECT, "(default)", "nam5")
 CREDENTIAL_CLASSES = {
     "google.oauth2.credentials": CredentialKind.USER,
     "google.auth.identity_pool": CredentialKind.WORKLOAD_IDENTITY,
@@ -137,3 +142,53 @@ def test_the_pubsub_extra_builds_both_clients_and_the_broker_closes_them() -> No
     broker.close()
     with pytest.raises(GcpPolicyError, match="closed"):
         broker.publish("events", b"x")
+
+
+def test_the_firestore_extra_builds_a_client_pinned_to_the_database() -> None:
+    pytest.importorskip("google.cloud.firestore")
+    client = firestore.default_client(FIRESTORE_SETTINGS, _anonymous())
+    try:
+        assert client.project == "example-project-1"
+        assert client._database_string == "projects/example-project-1/databases/(default)"
+    finally:
+        client.close()
+
+
+def test_the_firestore_extra_has_what_the_adapter_uses() -> None:
+    """Filters, ordering, document references and the transaction decorator, built offline."""
+    module = pytest.importorskip("google.cloud.firestore")
+    client = firestore.default_client(FIRESTORE_SETTINGS, _anonymous())
+    adapter = firestore.FirestoreAdapter(FIRESTORE_SETTINGS, client_factory=lambda *_: client)
+    try:
+        assert adapter.module is module and adapter.client is client
+        filters: list[tuple[str, str, object]] = [("n", ">=", 1), ("tags", "in", ["a"])]
+        query = adapter._filtered("c", filters)
+        query = query.order_by("n", direction=module.Query.DESCENDING).limit(2)
+        assert isinstance(query, module.Query)
+        identifier = firestore.document_id('["PRT",2020]')
+        reference = client.collection(firestore.CONTRACTS).document(identifier)
+        assert reference.path == f"dpl_contracts/{identifier}"
+        assert callable(module.transactional) and callable(client.transaction)
+    finally:
+        adapter.close()
+
+
+def test_the_library_refuses_the_hyphenated_array_operators() -> None:
+    """Kept from the lab: ``OPERATORS`` spells two array operators with hyphens, and
+    google-cloud-firestore spells them ``array_contains`` and ``array_contains_any``, so a filter
+    with either fails in the library with its ``ValueError``; the other eight are accepted."""
+    module = pytest.importorskip("google.cloud.firestore")
+    client = firestore.default_client(FIRESTORE_SETTINGS, _anonymous())
+    adapter = firestore.FirestoreAdapter(FIRESTORE_SETTINGS, client_factory=lambda *_: client)
+    refused = {"array-contains", "array-contains-any"}
+    try:
+        for operator in sorted(firestore.OPERATORS):
+            value: object = ["a"] if operator in {"in", "not-in", "array-contains-any"} else 1
+            filters: list[tuple[str, str, object]] = [("n", operator, value)]
+            if operator in refused:
+                with pytest.raises(ValueError, match=r"Operator string .* is invalid"):
+                    adapter._filtered("c", filters)
+            else:
+                assert isinstance(adapter._filtered("c", filters), module.Query)
+    finally:
+        adapter.close()

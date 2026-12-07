@@ -45,7 +45,12 @@ from data_platform_connectors.document.mongodb import settings as mongodb_settin
 from data_platform_connectors.document.mongodb import store as mongodb_store
 from data_platform_connectors.google import auth as google_auth
 from data_platform_connectors.google import bigquery as google_bigquery
+from data_platform_connectors.google import capabilities as google_capabilities
+from data_platform_connectors.google import errors as google_errors
+from data_platform_connectors.google import firestore as google_firestore
+from data_platform_connectors.google import publication as google_publication
 from data_platform_connectors.google import pubsub as google_pubsub
+from data_platform_connectors.google import quota as google_quota
 from data_platform_connectors.google import settings as google_settings
 from data_platform_connectors.google import storage as google_storage
 from data_platform_connectors.google.errors import GcpError
@@ -107,6 +112,7 @@ MISSING_DUCKDB = (
 """The engine's error without DuckDB is the lab's ``AnalyticalError``, message unchanged."""
 MISSING_GOOGLE = {
     "bigquery": "google-cloud-bigquery is not installed (poetry install --extras bigquery)",
+    "firestore": "google-cloud-firestore is not installed (poetry install --extras firestore)",
     "gcs": "google-cloud-storage is not installed (poetry install --extras gcs)",
     "pubsub": "google-cloud-pubsub is not installed (poetry install --extras pubsub)",
     "google-auth": "google-auth is not installed (poetry install --extras gcp)",
@@ -176,7 +182,12 @@ def test_the_distribution_offers_the_duckdb_and_motherduck_extras() -> None:
     pyarrow = [item for item in requirements if item.startswith("pyarrow")]
     assert len(pyarrow) == 1 and pyarrow[0].startswith("pyarrow (>=17.0.0) ; ")
     markers = set(pyarrow[0].split(" ; ", 1)[1].split(" or "))
-    assert markers == {'extra == "parquet"', 'extra == "motherduck"', 'extra == "bigquery"'}
+    assert markers == {
+        'extra == "parquet"',
+        'extra == "motherduck"',
+        'extra == "bigquery"',
+        'extra == "gcp"',
+    }
 
 
 @pytest.mark.parametrize("name", MODULES)
@@ -687,18 +698,31 @@ def test_the_motherduck_extra_provides_the_arrow_types_publication_uses() -> Non
 
 
 def test_the_distribution_offers_the_google_extras() -> None:
-    """The lab's constraints: google-auth in every Google extra, plus one client library each;
-    the bigquery extra adds pyarrow, which ``BigQueryAdapter.arrow`` needs."""
+    """The lab's constraints: google-auth in every Google extra, plus one client library each,
+    and ``gcp`` with BigQuery and Firestore; the bigquery and gcp extras add pyarrow, which
+    ``BigQueryAdapter.arrow`` and the BigQuery publication's Parquet need."""
     requirements = importlib.metadata.requires("data-platform-connectors") or []
-    assert sorted(item for item in requirements if item.startswith("google-")) == [
-        'google-auth (>=2.40,<3.0) ; extra == "bigquery" or extra == "gcs" or extra == "pubsub"',
-        'google-cloud-bigquery (>=3.30,<4.0) ; extra == "bigquery"',
-        'google-cloud-pubsub (>=2.28,<3.0) ; extra == "pubsub"',
-        'google-cloud-storage (>=2.19,<4.0) ; extra == "gcs"',
+    google = sorted(item for item in requirements if item.startswith("google-"))
+    assert [item.split(" ; ")[0] for item in google] == [
+        "google-auth (>=2.40,<3.0)",
+        "google-cloud-bigquery (>=3.30,<4.0)",
+        "google-cloud-firestore (>=2.20,<3.0)",
+        "google-cloud-pubsub (>=2.28,<3.0)",
+        "google-cloud-storage (>=2.19,<4.0)",
+    ]
+    markers = [set(item.split(" ; ")[1].split(" or ")) for item in google]
+    assert markers == [
+        {f'extra == "{name}"' for name in ("bigquery", "firestore", "gcp", "gcs", "pubsub")},
+        {'extra == "bigquery"', 'extra == "gcp"'},
+        {'extra == "firestore"', 'extra == "gcp"'},
+        {'extra == "pubsub"'},
+        {'extra == "gcs"'},
     ]
     pyarrow = [item for item in requirements if item.startswith("pyarrow")]
     assert len(pyarrow) == 1 and pyarrow[0].startswith("pyarrow (>=17.0.0) ; ")
-    assert 'extra == "bigquery"' in pyarrow[0].split(" ; ", 1)[1].split(" or ")
+    assert {'extra == "bigquery"', 'extra == "gcp"'} <= set(
+        pyarrow[0].split(" ; ", 1)[1].split(" or ")
+    )
 
 
 def test_every_module_imports_without_the_google_extras() -> None:
@@ -710,17 +734,24 @@ def test_every_module_imports_without_the_google_extras() -> None:
         sys.modules["google"] = None  # as if no Google extra were installed
         for name in sys.argv[1:]:
             importlib.import_module(name)
-        from data_platform_connectors.google import auth, bigquery, pubsub, storage
+        from data_platform_connectors.google import auth, bigquery, firestore, pubsub, storage
         from data_platform_connectors.google.errors import GcpError
-        from data_platform_connectors.google.settings import BigQuerySettings, GcpProject
+        from data_platform_connectors.google.settings import (
+            BigQuerySettings,
+            FirestoreSettings,
+            GcpProject,
+        )
 
         project = GcpProject("example-project-1", "123456789012", "adc", False)
         settings = BigQuerySettings(project, "example_dataset", "US", "sandbox", 10485760)
+        database = FirestoreSettings(project, "(default)", "nam5")
         adc = auth.AdcCredentials(None, auth.CredentialKind.USER, None)
         missing = {MISSING_GOOGLE!r}
         for build, extra in (
             (lambda: bigquery.default_client(settings, adc), "bigquery"),
             (lambda: bigquery.BigQueryAdapter(settings).query("SELECT 1"), "bigquery"),
+            (lambda: firestore.default_client(database, adc), "firestore"),
+            (lambda: firestore.FirestoreAdapter(database).count("c"), "firestore"),
             (lambda: storage.default_client(project, adc), "gcs"),
             (lambda: pubsub.default_clients(adc), "pubsub"),
             (lambda: auth.load_credentials(project), "google-auth"),
@@ -744,6 +775,7 @@ def test_a_missing_google_library_names_its_extra(monkeypatch: pytest.MonkeyPatc
         "google.auth",
         "google.auth.transport.requests",
         "google.cloud.bigquery",
+        "google.cloud.firestore",
         "google.cloud.storage",
         "google.cloud.pubsub_v1",
     ):
@@ -752,9 +784,11 @@ def test_a_missing_google_library_names_its_extra(monkeypatch: pytest.MonkeyPatc
     settings = google_settings.BigQuerySettings(
         project, "example_dataset", "US", "sandbox", 10_485_760
     )
+    database = google_settings.FirestoreSettings(project, "(default)", "nam5")
     adc = google_auth.AdcCredentials(None, google_auth.CredentialKind.USER, None)
     for build, extra in (
         (partial(google_bigquery.default_client, settings, adc), "bigquery"),
+        (partial(google_firestore.default_client, database, adc), "firestore"),
         (partial(google_storage.default_client, project, adc), "gcs"),
         (partial(google_pubsub.default_clients, adc), "pubsub"),
         (partial(google_auth.load_credentials, project), "google-auth"),
@@ -777,3 +811,54 @@ def test_the_google_adapters_use_core_s_contracts() -> None:
         store.exists("../a.txt")
     broker = google_pubsub.PubSubEventBroker("example-project-1", None, None)
     assert isinstance(broker, core_broker.EventBroker)
+
+
+def test_a_bigquery_publication_needs_pyarrow_only_for_its_parquet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plan builds and describes itself without pyarrow; its Parquet needs it and, as in the
+    lab, the import error itself comes through."""
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    project = google_settings.GcpProject("example-project-1", "123456789012", "adc", False)
+    settings = google_settings.BigQuerySettings(
+        project, "example_dataset", "US", "sandbox", 10_485_760
+    )
+    source = SourceTable(
+        dataset_id="example.table",
+        name="example_table",
+        columns=(("id", "BIGINT"), ("label", "VARCHAR")),
+        keys=("id",),
+        catalog_sha256="c" * 64,
+        parquet_sha256="d" * 64,
+        rows=((1, "a"), (2, None)),
+    )
+    plan = google_publication.TablePlan.build(source, settings)
+    assert plan.describe()["table"] == "example_table__dddddddddddd"
+    with pytest.raises(ModuleNotFoundError, match="pyarrow"):
+        plan.parquet_bytes()
+
+
+def test_the_google_publication_capability_and_quota_modules_use_core_and_the_adapters() -> None:
+    """Core's table contract and provider model, the registry's ``provider``, document
+    publication's ledger, and the adapters' own classes: no copies."""
+    assert vars(google_publication)["PublicationError"] is core_tables.PublicationError
+    assert vars(google_publication)["SourceTable"] is core_tables.SourceTable
+    assert vars(google_publication)["canonical_sha256"] is core_tables.canonical_sha256
+    assert issubclass(google_publication.ExpiredPublicationError, core_tables.PublicationError)
+    for name in ("BigQueryAdapter", "JobInfo"):
+        assert vars(google_publication)[name] is getattr(google_bigquery, name), name
+    assert vars(google_publication)["FirestoreAdapter"] is google_firestore.FirestoreAdapter
+    assert vars(google_capabilities)["provider"] is provider_registry.provider
+    assert vars(google_capabilities)["Capability"] is core_providers.Capability
+    for name in ("GcpError", "GcpPolicyError"):
+        assert vars(google_capabilities)[name] is getattr(google_errors, name), name
+        assert vars(google_quota)[name] is getattr(google_errors, name), name
+    assert vars(google_quota)["Measurement"] is core_providers.Measurement
+    assert vars(google_quota)["Basis"] is core_providers.Basis
+    assert vars(google_quota)["FirestoreSettings"] is google_settings.FirestoreSettings
+    assert vars(google_quota)["estimated_storage"] is google_firestore.estimated_storage
+    assert vars(google_quota)["LEDGER"] == publication.LEDGER == "dpl_publications"
+    assert vars(google_firestore)["Document"] is publication.Document
+    assert vars(google_firestore)["FirestoreSettings"] is google_settings.FirestoreSettings
+    assert issubclass(google_firestore.PartialWriteError, google_errors.GcpError)
+    assert issubclass(google_firestore.DocumentRejectedError, google_errors.GcpPolicyError)
