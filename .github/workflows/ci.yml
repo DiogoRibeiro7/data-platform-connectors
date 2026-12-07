@@ -107,7 +107,11 @@ jobs:
       - name: Write the import check
         run: |
           cat > "$RUNNER_TEMP/import_check.py" <<'PY'
-          """Import every module of the installed wheel; argv[1] is "plain" or the extra's name."""
+          """Import every module of the installed wheel; argv[1] is "plain" or the extra's name.
+
+          Each extra's adapter is checked with its driver installed (offline: no client connects)
+          and refused, naming the dependency, without it.
+          """
 
           import importlib
           import importlib.metadata
@@ -133,12 +137,25 @@ jobs:
           for name in names:
               importlib.import_module(name)
           loaded = {name.split(".")[0] for name in sys.modules}
-          assert not loaded & {"boto3", "botocore"}, "a module imported a driver eagerly"
+          drivers = {"boto3", "botocore", "confluent_kafka", "psycopg", "psycopg_binary"}
+          assert not loaded & drivers, "a module imported a driver eagerly"
 
-          from dataexcept import DependencyError
+          from dataexcept import DatabaseConnectionError, DependencyError
 
           from data_platform_connectors.object_storage.s3 import S3BlobStore
           from data_platform_connectors.object_storage.selection import S3Storage
+          from data_platform_connectors.relational.postgresql.run_metadata import PostgresRunStore
+          from data_platform_connectors.streaming.kafka import KafkaEventBroker
+
+
+          def refused(factory, message):
+              """The adapter needs a missing extra: building it names the dependency."""
+              try:
+                  factory()
+              except DependencyError as error:
+                  assert message in str(error), str(error)
+              else:
+                  raise SystemExit(f"built without its extra: {message}")
 
           if extra == "s3":
               store = S3BlobStore.from_boto3(
@@ -156,21 +173,55 @@ jobs:
                   lambda: S3BlobStore.from_boto3(bucket="example-bucket"),
                   lambda: S3Storage("example-bucket").open(),
               ):
-                  try:
-                      factory()
-                  except DependencyError as error:
-                      message = str(error)
-                      assert "boto3 is required for the S3 infrastructure adapter" in message
-                  else:
-                      raise SystemExit("the S3 client was built without the s3 extra")
+                  refused(factory, "boto3 is required for the S3 infrastructure adapter")
+
+          if extra == "kafka":
+              # The broker looks these three factories up; none connects until used.
+              import confluent_kafka
+
+              for name in ("Producer", "Consumer", "TopicPartition"):
+                  assert callable(getattr(confluent_kafka, name, None)), name
+              position = confluent_kafka.TopicPartition("events", 3, 42)
+              assert (position.topic, position.partition, position.offset) == ("events", 3, 42)
+          else:
+              assert importlib.util.find_spec("confluent_kafka") is None
+              refused(
+                  lambda: KafkaEventBroker("localhost:9092"),
+                  "confluent-kafka is required for Kafka broker support",
+              )
+
+          if extra == "postgresql":
+              # The binary build is installed; a malformed DSN fails before any connection.
+              import psycopg
+
+              assert psycopg.pq.__impl__ == "binary", psycopg.pq.__impl__
+              try:
+                  PostgresRunStore.connect("not-a-dsn")
+              except DatabaseConnectionError as error:
+                  assert isinstance(error.__cause__, psycopg.ProgrammingError), error.__cause__
+              else:
+                  raise SystemExit("a malformed DSN was accepted")
+          else:
+              assert importlib.util.find_spec("psycopg") is None
+              refused(
+                  lambda: PostgresRunStore.connect("postgresql://localhost/example"),
+                  "psycopg is required for PostgreSQL metadata storage",
+              )
 
           installed = {d.metadata["Name"].lower() for d in importlib.metadata.distributions()}
           third_party = installed - {"data-platform-connectors", "pip", "setuptools", "wheel"}
           required = {"data-platform-core", "dataexcept"}
+          extras = {
+              "s3": {"boto3", "botocore"},
+              "kafka": {"confluent-kafka"},
+              "postgresql": {"psycopg", "psycopg-binary"},
+          }
           if extra == "plain":
               assert third_party == required, f"unexpected distributions: {sorted(third_party)}"
           else:
-              assert required | {"boto3", "botocore"} <= third_party, sorted(third_party)
+              assert required | extras[extra] <= third_party, sorted(third_party)
+              others = set().union(*(names for name, names in extras.items() if name != extra))
+              assert not others & third_party, sorted(others & third_party)
           print(f"{extra}: checked {len(names) + 1} modules from {location}")
           PY
 
@@ -187,6 +238,20 @@ jobs:
           "$RUNNER_TEMP/s3/bin/python" -m pip install --quiet "$(ls dist/*.whl)[s3]"
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/s3/bin/python" -I import_check.py s3
+
+      - name: Install the wheel with the kafka extra and import every module
+        run: |
+          python -m venv "$RUNNER_TEMP/kafka"
+          "$RUNNER_TEMP/kafka/bin/python" -m pip install --quiet "$(ls dist/*.whl)[kafka]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/kafka/bin/python" -I import_check.py kafka
+
+      - name: Install the wheel with the postgresql extra and import every module
+        run: |
+          python -m venv "$RUNNER_TEMP/postgresql"
+          "$RUNNER_TEMP/postgresql/bin/python" -m pip install --quiet "$(ls dist/*.whl)[postgresql]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/postgresql/bin/python" -I import_check.py postgresql
 
       - name: Upload the distributions
         if: matrix.python-version == '3.11'

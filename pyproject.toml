@@ -15,9 +15,13 @@ DataExcept = "1.2.0"
 # Drivers are optional extras, imported only by the modules that need them
 # (tests/test_dependency_boundary.py).
 boto3 = { version = ">=1.40,<2.0", optional = true }
+confluent-kafka = { version = "2.15.0", optional = true }
+psycopg = { version = ">=3.2,<4.0", extras = ["binary"], optional = true }
 
 [tool.poetry.extras]
 s3 = ["boto3"]
+kafka = ["confluent-kafka"]
+postgresql = ["psycopg"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=8.0"

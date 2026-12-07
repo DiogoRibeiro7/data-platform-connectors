@@ -4,9 +4,12 @@ Object keys, on-disk paths and temporary names, the S3 selection embedded in has
 the role and provider-settings descriptions and errors the lab prints as JSON, the connection
 options built from those settings, and the synthetic vectors and distances its probes compare
 must not change when the lab starts importing these modules from here: data and reports already
-written depend on them. Every expected value below was computed by running the lab's own code at
-``SOURCE_COMMIT`` (a ``git archive`` export of ``python/src`` with DataExcept 1.2.0) on Python
-3.11, 3.12, 3.13 and 3.14, which agreed, and frozen here. All inputs are neutral examples.
+written depend on them. Nor may the statements, parameters and JSON column payloads the
+run-metadata store sends to PostgreSQL, its advisory-lock key, or the calls the Kafka broker
+makes on its client: recorded runs, running claims and published messages depend on them. Every
+expected value below was computed by running the lab's own code at ``SOURCE_COMMIT`` (a ``git
+archive`` export of ``python/src`` with DataExcept 1.2.0) on Python 3.11, 3.12, 3.13 and 3.14,
+which agreed, and frozen here. All inputs are neutral examples.
 """
 
 from __future__ import annotations
@@ -15,7 +18,13 @@ import base64
 import hashlib
 import json
 import pathlib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from urllib.parse import quote_plus
 
@@ -38,8 +47,9 @@ from data_platform_connectors.object_storage.roles import (
 )
 from data_platform_connectors.object_storage.s3 import S3BlobStore
 from data_platform_connectors.object_storage.selection import S3Storage
-from data_platform_connectors.relational.postgresql import neon
+from data_platform_connectors.relational.postgresql import neon, run_metadata
 from data_platform_connectors.relational.tidb import settings as tidb
+from data_platform_connectors.streaming import kafka as streaming_kafka
 
 SOURCE_COMMIT = "d8ad4d5172dd04691b3c634fe0d9690c249b4dc3"
 
@@ -2424,6 +2434,1345 @@ def test_every_settings_case_is_frozen() -> None:
     assert set(SETTINGS_REPORTS["motherduck_target"]) == set(MOTHERDUCK_TARGETS)
     assert set(SETTINGS_REPORTS["gcp"]) == set(GCP_CASES)
     assert set(SETTINGS_REPORTS["neon"]) == set(NEON_FILES)
+
+
+# Kafka streaming and PostgreSQL run metadata.
+#
+# The scenarios below drive streaming.kafka and relational.postgresql.run_metadata against
+# recording stand-ins for the confluent_kafka module and for psycopg and its connection. Each case
+# is a log, in order, of every call the adapter makes on the stand-ins (arguments shown by repr)
+# and of what each step returned or raised. The same code was run against the lab's
+# broker/kafka.py and metadata/postgres.py at SOURCE_COMMIT, and the logs it produced there are
+# frozen in KAFKA_FROZEN and RUN_METADATA_FROZEN.
+
+
+class _Shown:
+    """A recorded value whose ``repr`` is ``text``."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __repr__(self) -> str:
+        return self.text
+
+
+def _plain(value: Any) -> Any:
+    """A call argument as recorded: containers element-wise, callables as a marker."""
+    if isinstance(value, _TopicPartition):
+        return _Shown(f"TopicPartition({value.topic!r}, {value.partition!r}, {value.offset!r})")
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_plain(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if callable(value):
+        return _Shown("<callable>")
+    return value
+
+
+def _shown(value: Any) -> str:
+    """``repr``, except for objects without one of their own (no memory addresses)."""
+    shown = repr(value)
+    return f"<{type(value).__name__}>" if shown == object.__repr__(value) else shown
+
+
+class _Log:
+    """Records every call made on a stand-in, and every outcome, in order, as strings.
+
+    ``calls`` keeps the same calls unformatted, as ``(name, args, kwargs)``.
+    """
+
+    def __init__(self) -> None:
+        self.log: list[str] = []
+        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self.failures: dict[str, Exception] = {}
+
+    def record(self, name: str, *args: Any, **kwargs: Any) -> None:
+        shown = [repr(_plain(item)) for item in args]
+        shown += [f"{key}={_plain(item)!r}" for key, item in kwargs.items()]
+        self.log.append(f"{name}({', '.join(shown)})")
+        self.calls.append((name, args, kwargs))
+        failure = self.failures.get(name)
+        if failure is not None:
+            raise failure
+
+    def step(self, function: Callable[[], Any]) -> Any:
+        """Run ``function`` and log what it returned or raised; ``None`` if it raised."""
+        try:
+            result = function()
+        except Exception as error:
+            cause = error.__cause__
+            raised = f"raised {type(error).__name__}: {error}"
+            self.log.append(raised if cause is None else f"{raised} (from {type(cause).__name__})")
+            return None
+        self.log.append(f"returned {_shown(result)}")
+        return result
+
+    def importer(self, provided: object | None) -> Callable[..., Any]:
+        """A replacement for the module global ``import_module`` that returns ``provided``."""
+
+        def import_module(*args: Any, **kwargs: Any) -> Any:
+            self.record("import_module", *args, **kwargs)
+            if provided is None:
+                raise ModuleNotFoundError(f"No module named {args[0]!r}")
+            return provided
+
+        return import_module
+
+
+@contextmanager
+def _patched(module: Any, import_module: Callable[..., Any]) -> Iterator[None]:
+    original = module.import_module
+    module.import_module = import_module
+    try:
+        yield
+    finally:
+        module.import_module = original
+
+
+# Kafka: a recording stand-in for the confluent_kafka module.
+
+KAFKA_BOOTSTRAP = "localhost:9092"
+
+PUBLISHED: list[tuple[tuple[Any, ...], dict[str, Any]]] = [
+    (("events", b"payload"), {}),
+    (("events", b"payload"), {"key": b"key"}),
+    (("events", b"payload", b"positional-key"), {}),
+    ((" padded ", b""), {}),
+    (("sensor-events", b'{"event_id":"e-1","value":1.5}'), {"key": b"e-1"}),
+    (("events", b"\x00\x7f\x80\xff"), {"key": b""}),
+]
+"""Arguments of each ``publish`` call in the ``publish`` scenario."""
+
+
+class _TopicPartition:
+    def __init__(self, topic: str, partition: int, offset: int) -> None:
+        self.topic, self.partition, self.offset = topic, partition, offset
+
+
+class _KafkaMessage:
+    def __init__(
+        self,
+        topic: str,
+        partition: int,
+        offset: int,
+        key: bytes | None,
+        value: bytes | bytearray | None,
+        error: object | None = None,
+    ) -> None:
+        self._fields = (topic, partition, offset, key, value, error)
+
+    def topic(self) -> str:
+        return self._fields[0]
+
+    def partition(self) -> int:
+        return self._fields[1]
+
+    def offset(self) -> int:
+        return self._fields[2]
+
+    def key(self) -> bytes | None:
+        return self._fields[3]
+
+    def value(self) -> bytes | bytearray | None:
+        return self._fields[4]
+
+    def error(self) -> object | None:
+        return self._fields[5]
+
+
+class _FakeKafka(_Log):
+    """Producer, Consumer and TopicPartition, recording every call into one log."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.delivery_error: object | None = None
+        self.pending = 0
+        self.polled: list[_KafkaMessage | None] = []
+
+    def Producer(self, *args: Any, **kwargs: Any) -> _FakeKafka:
+        self.record("Producer", *args, **kwargs)
+        return self
+
+    def Consumer(self, *args: Any, **kwargs: Any) -> _FakeKafka:
+        self.record("Consumer", *args, **kwargs)
+        return self
+
+    def TopicPartition(self, *args: Any, **kwargs: Any) -> _TopicPartition:
+        self.record("TopicPartition", *args, **kwargs)
+        return _TopicPartition(*args, **kwargs)
+
+    def produce(self, *args: Any, **kwargs: Any) -> None:
+        self.record("produce", *args, **kwargs)
+        kwargs["callback"](self.delivery_error, None)
+
+    def flush(self, *args: Any, **kwargs: Any) -> int:
+        self.record("flush", *args, **kwargs)
+        return self.pending
+
+    def subscribe(self, *args: Any, **kwargs: Any) -> None:
+        self.record("subscribe", *args, **kwargs)
+
+    def poll(self, *args: Any, **kwargs: Any) -> _KafkaMessage | None:
+        self.record("poll", *args, **kwargs)
+        return self.polled.pop(0) if self.polled else None
+
+    def commit(self, *args: Any, **kwargs: Any) -> None:
+        self.record("commit", *args, **kwargs)
+
+    def close(self, *args: Any, **kwargs: Any) -> None:
+        self.record("close", *args, **kwargs)
+
+
+def _kafka_log(
+    module: Any,
+    act: Callable[[_FakeKafka, Any], Any],
+    kafka: _FakeKafka | None = None,
+    provided: object | None = "fake",
+    bootstrap_servers: str = KAFKA_BOOTSTRAP,
+    construction: bool = False,
+) -> list[str]:
+    """Build a broker over ``provided`` (the fake by default), then run ``act(kafka, broker)``.
+
+    The calls that build a working broker are logged only with ``construction``: the
+    ``publish`` and ``consume`` scenarios record them once for all cases.
+    """
+    kafka = kafka or _FakeKafka()
+    module_object = kafka if provided == "fake" else provided
+    with _patched(module, kafka.importer(module_object)):
+        broker = kafka.step(lambda: module.KafkaEventBroker(bootstrap_servers))
+    if broker is not None:
+        if not construction:
+            kafka.log.clear()
+        act(kafka, broker)
+    return kafka.log
+
+
+def _one(act: Callable[[Any], Any]) -> Callable[[_FakeKafka, Any], Any]:
+    """A case of a single step."""
+    return lambda kafka, broker: kafka.step(lambda: act(broker))
+
+
+def _after_consuming(act: Callable[[Any], Any]) -> Callable[[_FakeKafka, Any], Any]:
+    """A case that consumes one message first."""
+
+    def run(kafka: _FakeKafka, broker: Any) -> None:
+        kafka.step(lambda: broker.consume_one("events", "example-group"))
+        kafka.step(lambda: act(broker))
+
+    return run
+
+
+def kafka_publish(module: Any) -> dict[str, list[str]]:
+    """Producer configuration and the exact produce and flush calls of each publish."""
+
+    def publish_all(kafka: _FakeKafka, broker: Any) -> None:
+        for args, kwargs in PUBLISHED:
+            kafka.step(partial(broker.publish, *args, **kwargs))
+        kafka.step(broker.close)
+
+    return {"publish": _kafka_log(module, publish_all, construction=True)}
+
+
+def kafka_consume(module: Any) -> dict[str, list[str]]:
+    """Consumer configuration, poll timeouts, the messages built and the offsets committed."""
+    kafka = _FakeKafka()
+    kafka.polled = [
+        _KafkaMessage("events", 3, 41, b"k", b"v"),
+        None,
+        _KafkaMessage("other-events", 0, 0, None, bytearray(b"from-bytearray")),
+    ]
+
+    def consume_all(kafka: _FakeKafka, broker: Any) -> None:
+        kafka.step(lambda: broker.consume_one("events", "example-group"))
+        kafka.step(lambda: broker.acknowledge(module.BrokerMessage("events", 3, 41, b"k", b"v")))
+        kafka.step(lambda: broker.consume_one("events", "example-group", 2.5))
+        last = kafka.step(
+            lambda: broker.consume_one("other-events", "another-group", timeout_seconds=0.5)
+        )
+        kafka.step(lambda: broker.acknowledge(last))
+        kafka.step(broker.close)
+        kafka.step(lambda: broker.acknowledge(last))
+
+    return {"consume": _kafka_log(module, consume_all, kafka, construction=True)}
+
+
+def kafka_errors(module: Any) -> dict[str, list[str]]:
+    """Validation messages and how every client failure is classified."""
+
+    def fake(*polled: _KafkaMessage, **failures: Exception) -> _FakeKafka:
+        kafka = _FakeKafka()
+        kafka.polled = list(polled)
+        kafka.failures.update(failures)
+        return kafka
+
+    message = _KafkaMessage("events", 0, 1, b"k", b"v")
+    delivery = fake()
+    delivery.delivery_error = "delivery failed"
+    pending = fake()
+    pending.pending = 1
+    stale = module.BrokerMessage("events", 0, 1, b"k", b"v")
+    consume = _one(lambda broker: broker.consume_one("events", "example-group"))
+
+    def build(kafka: _FakeKafka, broker: Any) -> None:
+        """Nothing beyond building the broker."""
+
+    return {
+        "empty bootstrap servers": _kafka_log(module, build, bootstrap_servers="  "),
+        "missing confluent_kafka": _kafka_log(module, build, provided=None),
+        "incomplete confluent_kafka": _kafka_log(
+            module, build, provided=SimpleNamespace(Producer=dict, Consumer=dict)
+        ),
+        "producer construction fails": _kafka_log(
+            module, build, fake(Producer=OSError("no brokers"))
+        ),
+        "empty topic": _kafka_log(module, _one(lambda broker: broker.publish(" ", b"payload"))),
+        "text value": _kafka_log(module, _one(lambda broker: broker.publish("events", "value"))),
+        "text key": _kafka_log(module, _one(lambda broker: broker.publish("events", b"v", "k"))),
+        "produce fails": _kafka_log(
+            module,
+            _one(lambda broker: broker.publish("events", b"payload")),
+            fake(produce=OSError("broker unavailable")),
+        ),
+        "delivery fails": _kafka_log(
+            module, _one(lambda broker: broker.publish("events", b"x")), delivery
+        ),
+        "delivery times out": _kafka_log(
+            module, _one(lambda broker: broker.publish("events", b"x")), pending
+        ),
+        "consume empty topic": _kafka_log(
+            module, _one(lambda broker: broker.consume_one("", "example-group"))
+        ),
+        "consume empty group": _kafka_log(
+            module, _one(lambda broker: broker.consume_one("events", " "))
+        ),
+        "consume zero timeout": _kafka_log(
+            module, _one(lambda broker: broker.consume_one("events", "example-group", 0))
+        ),
+        "consumer construction fails": _kafka_log(
+            module, consume, fake(Consumer=OSError("no group coordinator"))
+        ),
+        "poll fails": _kafka_log(module, consume, fake(poll=OSError("poll failed"))),
+        "message error": _kafka_log(
+            module, consume, fake(_KafkaMessage("events", 0, 1, b"k", b"v", "transport failure"))
+        ),
+        "null payload": _kafka_log(
+            module, consume, fake(_KafkaMessage("events", 0, 1, b"k", None))
+        ),
+        "acknowledge without consumer": _kafka_log(
+            module, _one(lambda broker: broker.acknowledge(stale))
+        ),
+        "acknowledge a non-message": _kafka_log(
+            module,
+            _after_consuming(lambda broker: broker.acknowledge(("events", 0, 1))),
+            fake(message),
+        ),
+        "commit fails": _kafka_log(
+            module,
+            _after_consuming(lambda broker: broker.acknowledge(stale)),
+            fake(message, commit=OSError("commit failed")),
+        ),
+        "consumer close fails": _kafka_log(
+            module,
+            _after_consuming(lambda broker: broker.close()),
+            fake(message, close=OSError("close failed")),
+        ),
+        "flush and close fail": _kafka_log(
+            module,
+            _after_consuming(lambda broker: broker.close()),
+            fake(message, flush=OSError("flush failed"), close=OSError("close failed")),
+        ),
+    }
+
+
+KAFKA_SCENARIOS: dict[str, Callable[[Any], dict[str, list[str]]]] = {
+    "publish": kafka_publish,
+    "consume": kafka_consume,
+    "errors": kafka_errors,
+}
+
+
+def produced_messages(module: Any) -> list[dict[str, Any]]:
+    """The keyword arguments, but the delivery callback, of each produce call for PUBLISHED."""
+    kafka = _FakeKafka()
+    with _patched(module, kafka.importer(kafka)):
+        broker = module.KafkaEventBroker(KAFKA_BOOTSTRAP)
+    for args, kwargs in PUBLISHED:
+        broker.publish(*args, **kwargs)
+    produced = [call for call in kafka.calls if call[0] == "produce"]
+    assert all(not args and callable(kwargs["callback"]) for _, args, kwargs in produced)
+    return [{k: v for k, v in kwargs.items() if k != "callback"} for _, _, kwargs in produced]
+
+
+# PostgreSQL: a recording stand-in for the psycopg module and its connection.
+
+POSTGRES_DSN = "postgresql://example:example@localhost:5432/example"
+
+
+class _FakePostgres(_Log):
+    """``psycopg.connect`` and the connection and cursors it returns, in one log."""
+
+    def __init__(self, rows: list[tuple[Any, ...]] | None = None) -> None:
+        super().__init__()
+        self.rows: list[tuple[Any, ...]] = rows or []
+
+    def connect(self, *args: Any, **kwargs: Any) -> _FakePostgres:
+        self.record("connect", *args, **kwargs)
+        return self
+
+    def execute(self, *args: Any, **kwargs: Any) -> _FakePostgres:
+        self.record("execute", *args, **kwargs)
+        return self
+
+    def fetchone(self, *args: Any, **kwargs: Any) -> tuple[Any, ...] | None:
+        self.record("fetchone", *args, **kwargs)
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        self.record("fetchall", *args, **kwargs)
+        return list(self.rows)
+
+    def commit(self, *args: Any, **kwargs: Any) -> None:
+        self.record("commit", *args, **kwargs)
+
+    def rollback(self, *args: Any, **kwargs: Any) -> None:
+        self.record("rollback", *args, **kwargs)
+
+    def close(self, *args: Any, **kwargs: Any) -> None:
+        self.record("close", *args, **kwargs)
+
+
+RUNS: list[dict[str, Any]] = [
+    {
+        "pipeline_name": "demo",
+        "run_id": "r1",
+        "status": "success",
+        "started_at": "2026-09-01T00:00:00+00:00",
+        "ended_at": "2026-09-01T00:00:01+00:00",
+        "duration_seconds": 1.0,
+        "rows_read": 10,
+        "rows_written": 9,
+        "rows_rejected": 1,
+        "files_processed": 1,
+        "extra": {"source": "test"},
+    },
+    {"pipeline_name": "demo", "run_id": "r2", "status": "running", "started_at": ""},
+    {
+        "pipeline_name": "broker_to_iceberg",
+        "run_id": "events:0:7",
+        "status": "failed",
+        "started_at": "2026-09-01T00:00:00Z",
+        "ended_at": None,
+        "duration_seconds": 0.30000000000000004,
+        "files_rejected": 2,
+        "warnings": ["late file", 'schema drift: "value"'],
+        "errors": ["parse error at line 3"],
+        "extra": {
+            "attempt": 2,
+            "nested": {"b": [1, 2.5, None], "a": True},
+            "ratio": 0.1,
+            "big": 100000000000000000000,
+        },
+    },
+    {
+        "pipeline_name": "donn\u00e9es",
+        "run_id": "r-\u00e9",
+        "status": "success",
+        "started_at": "2026-09-01T00:00:00+01:00",
+        "warnings": ["donn\u00e9es manquantes", "\u2603"],
+        "errors": ["\u043a\u043b\u044e\u0447"],
+        "extra": {"r\u00e9gion": "exemple", "emoji": "\U0001f600", "tab\tnew\nline": "</x>"},
+    },
+]
+"""``RunMetadata`` keyword arguments saved by the ``save`` scenario."""
+
+ROWS: list[tuple[Any, ...]] = [
+    (
+        "demo",
+        "r1",
+        "success",
+        "2026-09-01T00:00:00+00:00",
+        "2026-09-01T00:00:01+00:00",
+        1.0,
+        10,
+        9,
+        1,
+        1,
+        0,
+        [],
+        [],
+        {"source": "test"},
+    ),
+    (
+        "demo",
+        "r2",
+        "running",
+        datetime(2026, 9, 1, 12, 30, tzinfo=UTC),
+        None,
+        Decimal("0"),
+        0,
+        0,
+        0,
+        0,
+        0,
+        '["w"]',
+        "[]",
+        '{"k": 1}',
+    ),
+    (
+        "demo",
+        "r3",
+        "failed",
+        None,
+        datetime(2026, 9, 1, 0, 0, 1, 500000, tzinfo=timezone(timedelta(hours=1))),
+        2,
+        "3",
+        4,
+        5,
+        6,
+        7,
+        ["a", "b"],
+        ["e"],
+        '{"nested": {"x": [1, 2]}}',
+    ),
+    ("demo", "r4", "success", date(2026, 9, 1), "", "0.5", True, 0, 0, 0, 0, "[]", "[]", "{}"),
+]
+"""Database rows (as psycopg may return them) read back by the ``read`` scenario."""
+
+CLAIMS: list[tuple[str, str, list[tuple[Any, ...]]]] = [
+    ("broker_to_iceberg", "events:0:7", [(True,)]),
+    ("a:b", "c", [(True,)]),
+    ("a", "b:c", [(False,)]),
+    ("", "", []),
+    ("donn\u00e9es", "r-1", [(None,)]),
+]
+"""(pipeline name, run id, rows the lock query returns) for the ``claims`` scenario."""
+
+
+def _store(module: Any, postgres: _FakePostgres) -> Any:
+    return module.PostgresRunStore(postgres)
+
+
+def _postgres_log(
+    module: Any, rows: list[tuple[Any, ...]] | None, act: Callable[..., Any], *args: Any
+) -> list[str]:
+    """Run ``act(store, *args)`` on a store over a fresh connection returning ``rows``."""
+    postgres = _FakePostgres(rows)
+    store = _store(module, postgres)
+    postgres.step(lambda: act(store, *args))
+    return postgres.log
+
+
+def _claim(store: Any, pipeline_name: str, run_id: str) -> tuple[Any, Any]:
+    return store.acquire_claim(pipeline_name, run_id), store.release_claim(pipeline_name, run_id)
+
+
+def postgres_save(module: Any) -> dict[str, list[str]]:
+    """The upsert statement, its parameters and the JSON column payloads of each run."""
+    return {
+        f"{arguments['pipeline_name']}/{arguments['run_id']}": _postgres_log(
+            module, None, lambda store, run: store.save(run), module.RunMetadata(**arguments)
+        )
+        for arguments in RUNS
+    }
+
+
+def postgres_read(module: Any) -> dict[str, list[str]]:
+    """The select statements and the snapshots built from each row shape."""
+
+    def get(store: Any, pipeline_name: str, run_id: str) -> Any:
+        return store.get(pipeline_name, run_id)
+
+    def list_recent(store: Any, *limit: Any) -> Any:
+        return store.list_recent(*limit)
+
+    cases = {f"get {row[1]}": _postgres_log(module, [row], get, "demo", row[1]) for row in ROWS}
+    cases["get missing"] = _postgres_log(module, None, get, "a", "b")
+    for limit, rows in (((), list(ROWS)), ((5,), []), ((1,), ROWS[:1])):
+        cases[f"list_recent{limit}"] = _postgres_log(module, rows, list_recent, *limit)
+    for bad in (0, -1, True, "5", 2.0):
+        cases[f"list_recent({bad!r})"] = _postgres_log(module, None, list_recent, bad)
+    return cases
+
+
+def postgres_claims(module: Any) -> dict[str, list[str]]:
+    """The advisory-lock statements, their key and the transaction calls around them."""
+    return {
+        f"{name}/{run_id}": _postgres_log(module, rows, _claim, name, run_id)
+        for name, run_id, rows in CLAIMS
+    }
+
+
+def postgres_connect(module: Any) -> dict[str, list[str]]:
+    """How ``connect`` loads psycopg, passes the DSN on and classifies every failure."""
+
+    def connect(provided: object | None, dsn: str = POSTGRES_DSN, close: bool = False) -> Any:
+        log = provided if isinstance(provided, _FakePostgres) else _Log()
+
+        def run() -> Any:
+            store = module.PostgresRunStore.connect(dsn)
+            if close:
+                store.close()
+            return store
+
+        with _patched(module, log.importer(provided)):
+            log.step(run)
+        return log.log
+
+    def failing(error: Exception) -> _FakePostgres:
+        postgres = _FakePostgres()
+        postgres.failures["connect"] = error
+        return postgres
+
+    return {
+        "connect and close": connect(_FakePostgres(), close=True),
+        "missing psycopg": connect(None),
+        "psycopg without connect": connect(SimpleNamespace(connect=None)),
+        "connection refused": connect(
+            failing(OSError("connection refused")),
+            "postgresql://example:secret@localhost:5432/example",
+        ),
+        "invalid DSN": connect(failing(ValueError("invalid DSN")), "not-a-dsn"),
+        "wrong DSN type": connect(failing(TypeError("dsn must be a string"))),
+    }
+
+
+def postgres_failures(module: Any) -> dict[str, list[str]]:
+    """Query and transaction failures, with the statement or run id they name."""
+    metadata = module.RunMetadata(**RUNS[1])
+    cases: dict[str, Callable[[Any], Any]] = {
+        "save execute": lambda store: store.save(metadata),
+        "save commit": lambda store: store.save(metadata),
+        "get execute": lambda store: store.get("demo", "r2"),
+        "get fetchone": lambda store: store.get("demo", "r2"),
+        "list_recent fetchall": lambda store: store.list_recent(),
+        "acquire_claim fetchone": lambda store: store.acquire_claim("demo", "r2"),
+        "acquire_claim commit": lambda store: store.acquire_claim("demo", "r2"),
+        "release_claim rollback": lambda store: store.release_claim("demo", "r2"),
+        "release_claim execute": lambda store: store.release_claim("demo", "r2"),
+        "release_claim commit": lambda store: store.release_claim("demo", "r2"),
+    }
+    logs: dict[str, list[str]] = {}
+    for label, act in cases.items():
+        postgres = _FakePostgres([(True,)])
+        failing = label.split()[-1]
+        postgres.failures[failing] = OSError(f"{failing} failed")
+        postgres.step(partial(act, _store(module, postgres)))
+        logs[label] = postgres.log
+    return logs
+
+
+POSTGRES_SCENARIOS: dict[str, Callable[[Any], dict[str, list[str]]]] = {
+    "save": postgres_save,
+    "read": postgres_read,
+    "claims": postgres_claims,
+    "connect": postgres_connect,
+    "failures": postgres_failures,
+}
+
+
+def run_metadata_statements(module: Any) -> dict[str, str]:
+    """The statement each store method sends, by method."""
+    acts: dict[str, Callable[[Any], Any]] = {
+        "save": lambda store: store.save(module.RunMetadata(**RUNS[0])),
+        "get": lambda store: store.get("demo", "r1"),
+        "list_recent": lambda store: store.list_recent(),
+        "acquire_claim": lambda store: store.acquire_claim("demo", "r1"),
+        "release_claim": lambda store: store.release_claim("demo", "r1"),
+    }
+    statements: dict[str, str] = {}
+    for name, act in acts.items():
+        postgres = _FakePostgres()
+        act(_store(module, postgres))
+        [query] = [args[0] for call, args, _ in postgres.calls if call == "execute"]
+        statements[name] = query
+    return statements
+
+
+def json_columns(module: Any) -> list[tuple[Any, ...]]:
+    """The warnings, errors and extra parameters ``save`` sends for each run in RUNS."""
+    columns = []
+    for arguments in RUNS:
+        postgres = _FakePostgres()
+        _store(module, postgres).save(module.RunMetadata(**arguments))
+        [parameters] = [args[1] for call, args, _ in postgres.calls if call == "execute"]
+        columns.append(parameters[11:])
+    return columns
+
+
+def claim_keys(module: Any) -> list[list[Any]]:
+    """The parameters of the lock and unlock statements for each claim in CLAIMS."""
+    keys = []
+    for pipeline_name, run_id, rows in CLAIMS:
+        postgres = _FakePostgres(rows)
+        _claim(_store(module, postgres), pipeline_name, run_id)
+        keys.append([args[1] for call, args, _ in postgres.calls if call == "execute"])
+    return keys
+
+
+# The statements PostgresRunStore sends, byte for byte.
+SAVE_SQL = (
+    "\n"
+    "        INSERT INTO pipeline_runs (\n"
+    "            pipeline_name, run_id, status, started_at, ended_at, duration_seconds,\n"
+    "            rows_read, rows_written, rows_rejected, files_processed, files_rejected,\n"
+    "            warnings, errors, extra\n"
+    "        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb)\n"
+    "        ON CONFLICT (pipeline_name, run_id) DO UPDATE SET\n"
+    "            status=EXCLUDED.status,\n"
+    "            started_at=EXCLUDED.started_at,\n"
+    "            ended_at=EXCLUDED.ended_at,\n"
+    "            duration_seconds=EXCLUDED.duration_seconds,\n"
+    "            rows_read=EXCLUDED.rows_read,\n"
+    "            rows_written=EXCLUDED.rows_written,\n"
+    "            rows_rejected=EXCLUDED.rows_rejected,\n"
+    "            files_processed=EXCLUDED.files_processed,\n"
+    "            files_rejected=EXCLUDED.files_rejected,\n"
+    "            warnings=EXCLUDED.warnings,\n"
+    "            errors=EXCLUDED.errors,\n"
+    "            extra=EXCLUDED.extra,\n"
+    "            updated_at=now()\n"
+    "        "
+)
+GET_SQL = (
+    "SELECT pipeline_name, run_id, status, started_at, ended_at, duration_seconds, rows_read, "
+    "rows_written, rows_rejected, files_processed, files_rejected, warnings, errors, extra "
+    "FROM pipeline_runs WHERE pipeline_name=%s AND run_id=%s"
+)
+LIST_RECENT_SQL = (
+    "SELECT pipeline_name, run_id, status, started_at, ended_at, duration_seconds, rows_read, "
+    "rows_written, rows_rejected, files_processed, files_rejected, warnings, errors, extra "
+    "FROM pipeline_runs ORDER BY started_at DESC NULLS LAST, recorded_at DESC LIMIT %s"
+)
+ADVISORY_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))"
+ADVISORY_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtextextended(%s, 0))"
+
+# The warnings, errors and extra parameters of each run in RUNS: json.dumps with its defaults
+# (ASCII escapes, insertion order), cast to jsonb by SAVE_SQL.
+JSON_COLUMNS: list[tuple[str, str, str]] = [
+    ("[]", "[]", '{"source": "test"}'),
+    ("[]", "[]", "{}"),
+    (
+        '["late file", "schema drift: \\"value\\""]',
+        '["parse error at line 3"]',
+        (
+            '{"attempt": 2, "nested": {"b": [1, 2.5, null], "a": true}, '
+            '"ratio": 0.1, "big": 100000000000000000000}'
+        ),
+    ),
+    (
+        '["donn\\u00e9es manquantes", "\\u2603"]',
+        '["\\u043a\\u043b\\u044e\\u0447"]',
+        ('{"r\\u00e9gion": "exemple", "emoji": "\\ud83d\\ude00", "tab\\tnew\\nline": "</x>"}'),
+    ),
+]
+
+# The advisory-lock key of each claim in CLAIMS, the one parameter of both ADVISORY_LOCK_SQL and
+# ADVISORY_UNLOCK_SQL: f"{len(pipeline_name)}:{pipeline_name}{len(run_id)}:{run_id}".
+CLAIM_KEYS: list[str] = [
+    "17:broker_to_iceberg10:events:0:7",
+    "3:a:b1:c",
+    "1:a3:b:c",
+    "0:0:",
+    "7:donn\xe9es3:r-1",
+]
+
+# The keyword arguments of each produce() call for PUBLISHED, but the delivery callback: no
+# headers, partition or timestamp, and the topic, key and value exactly as given.
+PRODUCED: list[dict[str, Any]] = [
+    {"topic": "events", "value": b"payload", "key": None},
+    {"topic": "events", "value": b"payload", "key": b"key"},
+    {"topic": "events", "value": b"payload", "key": b"positional-key"},
+    {"topic": " padded ", "value": b"", "key": None},
+    {"topic": "sensor-events", "value": b'{"event_id":"e-1","value":1.5}', "key": b"e-1"},
+    {"topic": "events", "value": b"\x00\x7f\x80\xff", "key": b""},
+]
+
+# The log of each case, by scenario.
+KAFKA_FROZEN: dict[str, dict[str, list[str]]] = {
+    "publish": {
+        "publish": [
+            "import_module('confluent_kafka')",
+            "Producer({'bootstrap.servers': 'localhost:9092'})",
+            "returned <KafkaEventBroker>",
+            "produce(topic='events', value=b'payload', key=None, callback=<callable>)",
+            "flush(10.0)",
+            "returned None",
+            "produce(topic='events', value=b'payload', key=b'key', callback=<callable>)",
+            "flush(10.0)",
+            "returned None",
+            (
+                "produce(topic='events', value=b'payload', key=b'positional-key', "
+                "callback=<callable>)"
+            ),
+            "flush(10.0)",
+            "returned None",
+            "produce(topic=' padded ', value=b'', key=None, callback=<callable>)",
+            "flush(10.0)",
+            "returned None",
+            (
+                "produce(topic='sensor-events', "
+                'value=b\'{"event_id":"e-1","value":1.5}\', key=b\'e-1\', '
+                "callback=<callable>)"
+            ),
+            "flush(10.0)",
+            "returned None",
+            "produce(topic='events', value=b'\\x00\\x7f\\x80\\xff', key=b'', callback=<callable>)",
+            "flush(10.0)",
+            "returned None",
+            "flush(10.0)",
+            "returned None",
+        ]
+    },
+    "consume": {
+        "consume": [
+            "import_module('confluent_kafka')",
+            "Producer({'bootstrap.servers': 'localhost:9092'})",
+            "returned <KafkaEventBroker>",
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            "returned BrokerMessage(topic='events', partition=3, offset=41, key=b'k', value=b'v')",
+            "TopicPartition('events', 3, 42)",
+            "commit(offsets=[TopicPartition('events', 3, 42)], asynchronous=False)",
+            "returned None",
+            "close()",
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(2.5)",
+            "returned None",
+            "close()",
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'another-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['other-events'])",
+            "poll(0.5)",
+            (
+                "returned BrokerMessage(topic='other-events', partition=0, offset=0, "
+                "key=None, value=b'from-bytearray')"
+            ),
+            "TopicPartition('other-events', 0, 1)",
+            "commit(offsets=[TopicPartition('other-events', 0, 1)], asynchronous=False)",
+            "returned None",
+            "flush(10.0)",
+            "close()",
+            "returned None",
+            "raised RuntimeError: cannot acknowledge without an active Kafka consumer",
+        ]
+    },
+    "errors": {
+        "empty bootstrap servers": ["raised ValueError: bootstrap_servers must not be empty"],
+        "missing confluent_kafka": [
+            "import_module('confluent_kafka')",
+            (
+                "raised DependencyError: confluent-kafka is required for Kafka broker "
+                "support (from ModuleNotFoundError)"
+            ),
+        ],
+        "incomplete confluent_kafka": [
+            "import_module('confluent_kafka')",
+            (
+                "raised DependencyError: confluent-kafka does not expose Producer, "
+                "Consumer, and TopicPartition"
+            ),
+        ],
+        "producer construction fails": [
+            "import_module('confluent_kafka')",
+            "Producer({'bootstrap.servers': 'localhost:9092'})",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "no brokers (from OSError)"
+            ),
+        ],
+        "empty topic": ["raised ValueError: topic must not be empty"],
+        "text value": ["raised TypeError: value must be bytes"],
+        "text key": ["raised TypeError: key must be bytes or None"],
+        "produce fails": [
+            "produce(topic='events', value=b'payload', key=None, callback=<callable>)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "broker unavailable (from OSError)"
+            ),
+        ],
+        "delivery fails": [
+            "produce(topic='events', value=b'x', key=None, callback=<callable>)",
+            "flush(10.0)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "delivery failed (from RuntimeError)"
+            ),
+        ],
+        "delivery times out": [
+            "produce(topic='events', value=b'x', key=None, callback=<callable>)",
+            "flush(10.0)",
+            "raised OperationTimeoutError: Operation 'Kafka publish' timed out after 10.0 seconds",
+        ],
+        "consume empty topic": ["raised ValueError: topic must not be empty"],
+        "consume empty group": ["raised ValueError: group_id must not be empty"],
+        "consume zero timeout": ["raised ValueError: timeout_seconds must be positive"],
+        "consumer construction fails": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "no group coordinator (from OSError)"
+            ),
+        ],
+        "poll fails": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "poll failed (from OSError)"
+            ),
+        ],
+        "message error": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "transport failure (from RuntimeError)"
+            ),
+        ],
+        "null payload": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "Kafka message payload is unexpectedly null (from RuntimeError)"
+            ),
+        ],
+        "acknowledge without consumer": [
+            "raised RuntimeError: cannot acknowledge without an active Kafka consumer"
+        ],
+        "acknowledge a non-message": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            "returned BrokerMessage(topic='events', partition=0, offset=1, key=b'k', value=b'v')",
+            "raised TypeError: message must be a BrokerMessage",
+        ],
+        "commit fails": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            "returned BrokerMessage(topic='events', partition=0, offset=1, key=b'k', value=b'v')",
+            "TopicPartition('events', 0, 2)",
+            "commit(offsets=[TopicPartition('events', 0, 2)], asynchronous=False)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "commit failed (from OSError)"
+            ),
+        ],
+        "consumer close fails": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            "returned BrokerMessage(topic='events', partition=0, offset=1, key=b'k', value=b'v')",
+            "flush(10.0)",
+            "close()",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "close failed (from OSError)"
+            ),
+        ],
+        "flush and close fail": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            "returned BrokerMessage(topic='events', partition=0, offset=1, key=b'k', value=b'v')",
+            "flush(10.0)",
+            "close()",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "flush failed (from OSError)"
+            ),
+        ],
+    },
+}
+
+RUN_METADATA_FROZEN: dict[str, dict[str, list[str]]] = {
+    "save": {
+        "demo/r1": [
+            (
+                f"execute({SAVE_SQL!r}, ('demo', 'r1', 'success', "
+                "'2026-09-01T00:00:00+00:00', '2026-09-01T00:00:01+00:00', 1.0, 10, 9, "
+                "1, 1, 0, '[]', '[]', '{\"source\": \"test\"}'))"
+            ),
+            "commit()",
+            "returned None",
+        ],
+        "demo/r2": [
+            (
+                f"execute({SAVE_SQL!r}, ('demo', 'r2', 'running', None, None, 0.0, 0, "
+                "0, 0, 0, 0, '[]', '[]', '{}'))"
+            ),
+            "commit()",
+            "returned None",
+        ],
+        "broker_to_iceberg/events:0:7": [
+            (
+                f"execute({SAVE_SQL!r}, ('broker_to_iceberg', 'events:0:7', 'failed', "
+                "'2026-09-01T00:00:00Z', None, 0.30000000000000004, 0, 0, 0, 0, 2, "
+                '\'["late file", "schema drift: \\\\"value\\\\""]\', \'["parse '
+                'error at line 3"]\', \'{"attempt": 2, "nested": {"b": [1, 2.5, '
+                'null], "a": true}, "ratio": 0.1, "big": '
+                "100000000000000000000}'))"
+            ),
+            "commit()",
+            "returned None",
+        ],
+        "donn\xe9es/r-\xe9": [
+            (
+                f"execute({SAVE_SQL!r}, ('donn\xe9es', 'r-\xe9', 'success', "
+                "'2026-09-01T00:00:00+01:00', None, 0.0, 0, 0, 0, 0, 0, "
+                '\'["donn\\\\u00e9es manquantes", "\\\\u2603"]\', '
+                '\'["\\\\u043a\\\\u043b\\\\u044e\\\\u0447"]\', \'{"r\\\\u00e9gion": '
+                '"exemple", "emoji": "\\\\ud83d\\\\ude00", '
+                '"tab\\\\tnew\\\\nline": "</x>"}\'))'
+            ),
+            "commit()",
+            "returned None",
+        ],
+    },
+    "read": {
+        "get r1": [
+            f"execute({GET_SQL!r}, ('demo', 'r1'))",
+            "fetchone()",
+            (
+                "returned RunMetadata(pipeline_name='demo', run_id='r1', "
+                "status='success', started_at='2026-09-01T00:00:00+00:00', "
+                "ended_at='2026-09-01T00:00:01+00:00', duration_seconds=1.0, "
+                "rows_read=10, rows_written=9, rows_rejected=1, files_processed=1, "
+                "files_rejected=0, warnings=[], errors=[], extra={'source': 'test'})"
+            ),
+        ],
+        "get r2": [
+            f"execute({GET_SQL!r}, ('demo', 'r2'))",
+            "fetchone()",
+            (
+                "returned RunMetadata(pipeline_name='demo', run_id='r2', "
+                "status='running', started_at='2026-09-01T12:30:00+00:00', "
+                "ended_at=None, duration_seconds=0.0, rows_read=0, rows_written=0, "
+                "rows_rejected=0, files_processed=0, files_rejected=0, warnings=['w'], "
+                "errors=[], extra={'k': 1})"
+            ),
+        ],
+        "get r3": [
+            f"execute({GET_SQL!r}, ('demo', 'r3'))",
+            "fetchone()",
+            (
+                "returned RunMetadata(pipeline_name='demo', run_id='r3', "
+                "status='failed', started_at='', "
+                "ended_at='2026-09-01T00:00:01.500000+01:00', duration_seconds=2.0, "
+                "rows_read=3, rows_written=4, rows_rejected=5, files_processed=6, "
+                "files_rejected=7, warnings=['a', 'b'], errors=['e'], extra={'nested': "
+                "{'x': [1, 2]}})"
+            ),
+        ],
+        "get r4": [
+            f"execute({GET_SQL!r}, ('demo', 'r4'))",
+            "fetchone()",
+            (
+                "returned RunMetadata(pipeline_name='demo', run_id='r4', "
+                "status='success', started_at='2026-09-01', ended_at=None, "
+                "duration_seconds=0.5, rows_read=1, rows_written=0, rows_rejected=0, "
+                "files_processed=0, files_rejected=0, warnings=[], errors=[], extra={})"
+            ),
+        ],
+        "get missing": [f"execute({GET_SQL!r}, ('a', 'b'))", "fetchone()", "returned None"],
+        "list_recent()": [
+            f"execute({LIST_RECENT_SQL!r}, (20,))",
+            "fetchall()",
+            (
+                "returned [RunMetadata(pipeline_name='demo', run_id='r1', "
+                "status='success', started_at='2026-09-01T00:00:00+00:00', "
+                "ended_at='2026-09-01T00:00:01+00:00', duration_seconds=1.0, "
+                "rows_read=10, rows_written=9, rows_rejected=1, files_processed=1, "
+                "files_rejected=0, warnings=[], errors=[], extra={'source': 'test'}), "
+                "RunMetadata(pipeline_name='demo', run_id='r2', status='running', "
+                "started_at='2026-09-01T12:30:00+00:00', ended_at=None, "
+                "duration_seconds=0.0, rows_read=0, rows_written=0, rows_rejected=0, "
+                "files_processed=0, files_rejected=0, warnings=['w'], errors=[], "
+                "extra={'k': 1}), RunMetadata(pipeline_name='demo', run_id='r3', "
+                "status='failed', started_at='', "
+                "ended_at='2026-09-01T00:00:01.500000+01:00', duration_seconds=2.0, "
+                "rows_read=3, rows_written=4, rows_rejected=5, files_processed=6, "
+                "files_rejected=7, warnings=['a', 'b'], errors=['e'], extra={'nested': "
+                "{'x': [1, 2]}}), RunMetadata(pipeline_name='demo', run_id='r4', "
+                "status='success', started_at='2026-09-01', ended_at=None, "
+                "duration_seconds=0.5, rows_read=1, rows_written=0, rows_rejected=0, "
+                "files_processed=0, files_rejected=0, warnings=[], errors=[], "
+                "extra={})]"
+            ),
+        ],
+        "list_recent(5,)": [f"execute({LIST_RECENT_SQL!r}, (5,))", "fetchall()", "returned []"],
+        "list_recent(1,)": [
+            f"execute({LIST_RECENT_SQL!r}, (1,))",
+            "fetchall()",
+            (
+                "returned [RunMetadata(pipeline_name='demo', run_id='r1', "
+                "status='success', started_at='2026-09-01T00:00:00+00:00', "
+                "ended_at='2026-09-01T00:00:01+00:00', duration_seconds=1.0, "
+                "rows_read=10, rows_written=9, rows_rejected=1, files_processed=1, "
+                "files_rejected=0, warnings=[], errors=[], extra={'source': 'test'})]"
+            ),
+        ],
+        "list_recent(0)": ["raised ValueError: limit must be positive"],
+        "list_recent(-1)": ["raised ValueError: limit must be positive"],
+        "list_recent(True)": ["raised TypeError: limit must be an integer"],
+        "list_recent('5')": ["raised TypeError: limit must be an integer"],
+        "list_recent(2.0)": ["raised TypeError: limit must be an integer"],
+    },
+    "claims": {
+        "broker_to_iceberg/events:0:7": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('17:broker_to_iceberg10:events:0:7',))",
+            "fetchone()",
+            "commit()",
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('17:broker_to_iceberg10:events:0:7',))",
+            "commit()",
+            "returned (True, None)",
+        ],
+        "a:b/c": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('3:a:b1:c',))",
+            "fetchone()",
+            "commit()",
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('3:a:b1:c',))",
+            "commit()",
+            "returned (True, None)",
+        ],
+        "a/b:c": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('1:a3:b:c',))",
+            "fetchone()",
+            "commit()",
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('1:a3:b:c',))",
+            "commit()",
+            "returned (False, None)",
+        ],
+        "/": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('0:0:',))",
+            "fetchone()",
+            "commit()",
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('0:0:',))",
+            "commit()",
+            "returned (False, None)",
+        ],
+        "donn\xe9es/r-1": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('7:donn\xe9es3:r-1',))",
+            "fetchone()",
+            "commit()",
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('7:donn\xe9es3:r-1',))",
+            "commit()",
+            "returned (False, None)",
+        ],
+    },
+    "connect": {
+        "connect and close": [
+            "import_module('psycopg')",
+            "connect('postgresql://example:example@localhost:5432/example')",
+            "close()",
+            "returned <PostgresRunStore>",
+        ],
+        "missing psycopg": [
+            "import_module('psycopg')",
+            (
+                "raised DependencyError: psycopg is required for PostgreSQL metadata "
+                "storage (from ModuleNotFoundError)"
+            ),
+        ],
+        "psycopg without connect": [
+            "import_module('psycopg')",
+            "raised DependencyError: psycopg installation does not expose connect()",
+        ],
+        "connection refused": [
+            "import_module('psycopg')",
+            "connect('postgresql://example:secret@localhost:5432/example')",
+            (
+                "raised DatabaseConnectionError: PostgreSQL connection failed: "
+                "connection refused (from OSError)"
+            ),
+        ],
+        "invalid DSN": [
+            "import_module('psycopg')",
+            "connect('not-a-dsn')",
+            "raised ValueError: invalid DSN",
+        ],
+        "wrong DSN type": [
+            "import_module('psycopg')",
+            "connect('postgresql://example:example@localhost:5432/example')",
+            "raised TypeError: dsn must be a string",
+        ],
+    },
+    "failures": {
+        "save execute": [
+            (
+                f"execute({SAVE_SQL!r}, ('demo', 'r2', 'running', None, None, 0.0, 0, "
+                "0, 0, 0, 0, '[]', '[]', '{}'))"
+            ),
+            (
+                f"raised QueryExecutionError: Query failed: {SAVE_SQL} (execute failed) "
+                "(from OSError)"
+            ),
+        ],
+        "save commit": [
+            (
+                f"execute({SAVE_SQL!r}, ('demo', 'r2', 'running', None, None, 0.0, 0, "
+                "0, 0, 0, 0, '[]', '[]', '{}'))"
+            ),
+            "commit()",
+            "raised TransactionError: Database commit failed: commit failed (from OSError)",
+        ],
+        "get execute": [
+            f"execute({GET_SQL!r}, ('demo', 'r2'))",
+            f"raised QueryExecutionError: Query failed: {GET_SQL} (execute failed) (from OSError)",
+        ],
+        "get fetchone": [
+            f"execute({GET_SQL!r}, ('demo', 'r2'))",
+            "fetchone()",
+            (
+                f"raised QueryExecutionError: Query failed: {GET_SQL} (fetchone failed) "
+                "(from OSError)"
+            ),
+        ],
+        "list_recent fetchall": [
+            f"execute({LIST_RECENT_SQL!r}, (20,))",
+            "fetchall()",
+            (
+                f"raised QueryExecutionError: Query failed: {LIST_RECENT_SQL} (fetchall "
+                "failed) (from OSError)"
+            ),
+        ],
+        "acquire_claim fetchone": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('4:demo2:r2',))",
+            "fetchone()",
+            (
+                f"raised QueryExecutionError: Query failed: {ADVISORY_LOCK_SQL} "
+                "(fetchone failed) (from OSError)"
+            ),
+        ],
+        "acquire_claim commit": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('4:demo2:r2',))",
+            "fetchone()",
+            "commit()",
+            "raised TransactionError: Database commit failed: commit failed (from OSError)",
+        ],
+        "release_claim rollback": [
+            "rollback()",
+            "raised TransactionError: Database rollback failed: rollback failed (from OSError)",
+        ],
+        "release_claim execute": [
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('4:demo2:r2',))",
+            (
+                f"raised QueryExecutionError: Query failed: {ADVISORY_UNLOCK_SQL} "
+                "(execute failed) (from OSError)"
+            ),
+        ],
+        "release_claim commit": [
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('4:demo2:r2',))",
+            "commit()",
+            "raised TransactionError: Database commit failed: commit failed (from OSError)",
+        ],
+    },
+}
+
+KAFKA_CASES = [(scenario, case) for scenario, cases in KAFKA_FROZEN.items() for case in cases]
+RUN_METADATA_CASES = [
+    (scenario, case) for scenario, cases in RUN_METADATA_FROZEN.items() for case in cases
+]
+
+
+@pytest.mark.parametrize(("scenario", "case"), KAFKA_CASES)
+def test_kafka_calls_and_outcomes_are_frozen(scenario: str, case: str) -> None:
+    assert KAFKA_SCENARIOS[scenario](streaming_kafka)[case] == KAFKA_FROZEN[scenario][case]
+
+
+@pytest.mark.parametrize(("scenario", "case"), RUN_METADATA_CASES)
+def test_run_metadata_calls_and_outcomes_are_frozen(scenario: str, case: str) -> None:
+    observed = POSTGRES_SCENARIOS[scenario](run_metadata)[case]
+    assert observed == RUN_METADATA_FROZEN[scenario][case]
+
+
+def test_every_kafka_and_run_metadata_case_is_frozen() -> None:
+    assert {name: set(run(streaming_kafka)) for name, run in KAFKA_SCENARIOS.items()} == {
+        name: set(cases) for name, cases in KAFKA_FROZEN.items()
+    }
+    assert {name: set(run(run_metadata)) for name, run in POSTGRES_SCENARIOS.items()} == {
+        name: set(cases) for name, cases in RUN_METADATA_FROZEN.items()
+    }
+
+
+def test_kafka_produced_messages_are_frozen() -> None:
+    assert produced_messages(streaming_kafka) == PRODUCED
+
+
+def test_run_metadata_statements_are_frozen() -> None:
+    assert run_metadata_statements(run_metadata) == {
+        "save": SAVE_SQL,
+        "get": GET_SQL,
+        "list_recent": LIST_RECENT_SQL,
+        "acquire_claim": ADVISORY_LOCK_SQL,
+        "release_claim": ADVISORY_UNLOCK_SQL,
+    }
+
+
+def test_run_metadata_json_columns_are_frozen() -> None:
+    assert json_columns(run_metadata) == JSON_COLUMNS
+
+
+def test_advisory_lock_keys_are_frozen() -> None:
+    assert claim_keys(run_metadata) == [[(key,), (key,)] for key in CLAIM_KEYS]
 
 
 def test_the_values_were_frozen_from_the_provenance_commit() -> None:

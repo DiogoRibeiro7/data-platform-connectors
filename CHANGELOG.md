@@ -5,9 +5,10 @@ All notable changes to this package are recorded here. Versions follow semantic 
 
 ## [Unreleased]
 
-Provider settings and vector helpers, extracted from `data-platform-lab` at the same commit,
-`d8ad4d5172dd04691b3c634fe0d9690c249b4dc3` (see [PROVENANCE.md](PROVENANCE.md)). No new
-dependency or extra.
+Provider settings and vector helpers (no new dependency or extra), and the Kafka event broker
+and the PostgreSQL run-metadata store (each with a new optional extra), extracted from
+`data-platform-lab` at the same commit, `d8ad4d5172dd04691b3c634fe0d9690c249b4dc3` (see
+[PROVENANCE.md](PROVENANCE.md)).
 
 ### Added
 
@@ -24,6 +25,20 @@ dependency or extra.
 - Byte-equality tests frozen from the lab for every settings report and error, the connection
   options, Neon URL selection, synthetic vectors, distances and rankings; the dependency boundary
   test now also requires these modules to import the standard library and core only.
+- Streaming (`data_platform_connectors.streaming`):
+  - `kafka`: `KafkaEventBroker`, the Kafka adapter of core's `EventBroker`, extracted from the
+    lab's `broker/kafka.py`.
+- Relational (`data_platform_connectors.relational`):
+  - `postgresql.run_metadata`: `PostgresRunStore`, the PostgreSQL adapter of core's `RunStore`,
+    extracted from the lab's `metadata/postgres.py`.
+- The `kafka` extra (`confluent-kafka ==2.15.0`) and the `postgresql` extra
+  (`psycopg[binary] >=3.2,<4.0`), the lab's constraints.
+- Byte-equality tests frozen from the lab: the run-metadata statements, parameters, JSON column
+  payloads and advisory-lock keys, and the Kafka broker's calls on its client, with every
+  outcome and error message.
+- The dependency boundary allows `confluent_kafka` only in `streaming.kafka` and `psycopg` only
+  in `relational.postgresql.run_metadata`.
+- CI wheel checks with the `kafka` and with the `postgresql` extra.
 
 ### Differs from data-platform-lab
 

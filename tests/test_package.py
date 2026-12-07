@@ -14,12 +14,17 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from data_platform_core import observability as core_observability
+from data_platform_core.broker import store as core_broker
+from data_platform_core.metadata import store as core_metadata
 from data_platform_core.storage import store as core_store
-from dataexcept import DependencyError
+from dataexcept import DatabaseConnectionError, DependencyError
 
 import data_platform_connectors
 from data_platform_connectors.object_storage import local, s3
 from data_platform_connectors.object_storage.selection import S3Storage
+from data_platform_connectors.relational.postgresql import run_metadata
+from data_platform_connectors.streaming import kafka
 
 MODULES = sorted(
     info.name
@@ -33,7 +38,9 @@ DRIVERS = (
     "boto3",
     "botocore",
     "s3transfer",
+    "confluent_kafka",
     "psycopg",
+    "psycopg_binary",
     "pymysql",
     "pymongo",
     "duckdb",
@@ -41,6 +48,8 @@ DRIVERS = (
     "google",
 )
 """Drivers and SDKs that connectors use, or are planned to use, only as optional extras."""
+MISSING_CONFLUENT_KAFKA = "confluent-kafka is required for Kafka broker support"
+MISSING_PSYCOPG = "psycopg is required for PostgreSQL metadata storage"
 
 
 def _run(script: str) -> subprocess.CompletedProcess[str]:
@@ -67,6 +76,15 @@ def test_the_distribution_requires_core_and_dataexcept_and_offers_the_s3_extra()
     )
     boto3 = [item for item in requirements if item.startswith("boto3")]
     assert boto3 and boto3[0].endswith('extra == "s3"')
+
+
+def test_the_distribution_offers_the_kafka_and_postgresql_extras() -> None:
+    """The lab's constraints: confluent-kafka pinned exactly, psycopg 3 with its binary build."""
+    requirements = importlib.metadata.requires("data-platform-connectors") or []
+    kafka_extra = [item for item in requirements if item.startswith("confluent-kafka")]
+    assert kafka_extra == ['confluent-kafka (==2.15.0) ; extra == "kafka"']
+    postgresql = [item for item in requirements if item.startswith("psycopg")]
+    assert postgresql == ['psycopg[binary] (>=3.2,<4.0) ; extra == "postgresql"']
 
 
 @pytest.mark.parametrize("name", MODULES)
@@ -134,6 +152,79 @@ def test_missing_boto3_is_a_dependency_error(monkeypatch: pytest.MonkeyPatch) ->
 
 
 @pytest.mark.parametrize(
+    ("extra", "driver", "build", "message"),
+    [
+        (
+            "kafka",
+            "confluent_kafka",
+            'KafkaEventBroker("localhost:9092")',
+            MISSING_CONFLUENT_KAFKA,
+        ),
+        (
+            "postgresql",
+            "psycopg",
+            'PostgresRunStore.connect("postgresql://localhost/example")',
+            MISSING_PSYCOPG,
+        ),
+    ],
+)
+def test_every_module_imports_without_the_kafka_or_postgresql_extra(
+    extra: str, driver: str, build: str, message: str
+) -> None:
+    """Without the driver every module imports, and the adapter names the missing dependency."""
+    result = _run(
+        f"""
+        import importlib, sys
+        sys.modules[{driver!r}] = None  # as if the {extra} extra were not installed
+        for name in sys.argv[1:]:
+            importlib.import_module(name)
+        from dataexcept import DependencyError
+        from data_platform_connectors.relational.postgresql.run_metadata import PostgresRunStore
+        from data_platform_connectors.streaming.kafka import KafkaEventBroker
+        try:
+            {build}
+        except DependencyError as error:
+            assert {message!r} in str(error), str(error)
+        else:
+            raise AssertionError("built without the {extra} extra")
+        """
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_missing_confluent_kafka_is_a_dependency_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "confluent_kafka", None)
+    with pytest.raises(DependencyError, match=MISSING_CONFLUENT_KAFKA) as error:
+        kafka.KafkaEventBroker("localhost:9092")
+    assert isinstance(error.value.__cause__, ModuleNotFoundError)
+
+
+def test_missing_psycopg_is_a_dependency_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    with pytest.raises(DependencyError, match=MISSING_PSYCOPG) as error:
+        run_metadata.PostgresRunStore.connect("postgresql://localhost/example")
+    assert isinstance(error.value.__cause__, ModuleNotFoundError)
+
+
+def test_the_kafka_extra_provides_what_the_broker_uses() -> None:
+    """confluent-kafka exposes the three factories the broker looks up; offline, no broker."""
+    confluent_kafka = pytest.importorskip("confluent_kafka")
+    for name in ("Producer", "Consumer", "TopicPartition"):
+        assert callable(getattr(confluent_kafka, name, None)), name
+    position = confluent_kafka.TopicPartition("events", 3, 42)
+    assert (position.topic, position.partition, position.offset) == ("events", 3, 42)
+
+
+def test_the_postgresql_extra_provides_psycopg_with_its_binary_build() -> None:
+    """The real driver is used and its errors classified; the malformed DSN never connects."""
+    psycopg = pytest.importorskip("psycopg")
+    assert psycopg.pq.__impl__ == "binary"
+    with pytest.raises(DatabaseConnectionError, match="PostgreSQL connection failed") as error:
+        run_metadata.PostgresRunStore.connect("not-a-dsn")
+    assert isinstance(error.value.__cause__, psycopg.ProgrammingError)
+
+
+@pytest.mark.parametrize(
     "path", sorted(PACKAGE_ROOT.rglob("__init__.py")), ids=lambda path: path.parent.name
 )
 def test_package_init_modules_import_nothing(path: Path) -> None:
@@ -160,3 +251,12 @@ def test_the_storage_contract_is_core_s(tmp_path: Path) -> None:
     assert type(remote.put_bytes("a.txt", b"a")) is core_store.StoredObject
     with pytest.raises(core_store.StorageKeyError):
         remote.exists("../a.txt")
+
+
+def test_the_broker_and_run_store_contracts_are_core_s() -> None:
+    """The adapters implement core's protocols with core's own classes."""
+    assert vars(kafka)["BrokerMessage"] is core_broker.BrokerMessage
+    assert vars(run_metadata)["RunMetadata"] is core_observability.RunMetadata
+    assert isinstance(object.__new__(kafka.KafkaEventBroker), core_broker.EventBroker)
+    store = run_metadata.PostgresRunStore(cast(Any, SimpleNamespace()))
+    assert isinstance(store, core_metadata.RunStore)

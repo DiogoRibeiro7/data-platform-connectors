@@ -9,8 +9,11 @@ driver.
 * :mod:`~data_platform_connectors.object_storage` - the local filesystem and S3-compatible
   object stores, explicit S3 selection, least-privilege storage roles and the Cloudflare R2
   rules (``s3`` extra for the S3 client);
-* :mod:`~data_platform_connectors.relational` - TiDB settings (``relational.tidb.settings``)
-  and Neon PostgreSQL URLs (``relational.postgresql.neon``);
+* :mod:`~data_platform_connectors.streaming` - the Kafka event broker (``kafka`` extra for the
+  confluent-kafka client);
+* :mod:`~data_platform_connectors.relational` - TiDB settings (``relational.tidb.settings``),
+  Neon PostgreSQL URLs (``relational.postgresql.neon``) and the PostgreSQL run-metadata store
+  (``relational.postgresql.run_metadata``, ``postgresql`` extra for psycopg);
 * :mod:`~data_platform_connectors.document` - MongoDB settings
   (``document.mongodb.settings``);
 * :mod:`~data_platform_connectors.analytical` - MotherDuck settings
