@@ -336,6 +336,32 @@ jobs:
               else:
                   raise SystemExit("connected without the mongodb extra")
 
+          # The MongoDB CLI checks settings without any driver; without PyMongo, connect exits 3.
+          from data_platform_connectors.cli import mongodb as mongodb_cli
+
+
+          def mongodb_command(argv):
+              """Run the MongoDB CLI on local settings; return its exit status and report."""
+              output = io.StringIO()
+              status = 0
+              with contextlib.redirect_stdout(output):
+                  try:
+                      mongodb_cli.main(argv, environ=mongodb_local_environ)
+                  except SystemExit as error:
+                      status = error.code
+              return status, json.loads(output.getvalue())
+
+
+          mongodb_local_environ = {
+              "MONGODB_URI": "mongodb://localhost:27017/",
+              "MONGODB_DATABASE": "example_db",
+          }
+          status, report = mongodb_command(["check"])
+          assert (status, report["status"], report["atlas_api"]) == (0, "valid", None), report
+          if extra != "mongodb":
+              status, report = mongodb_command(["connect"])
+              assert status == 3 and "PyMongo is not installed" in report["error"], report
+
           if extra in {"duckdb", "motherduck"}:
               # The local engine runs in process: extension loading off, configuration locked.
               import duckdb
@@ -358,6 +384,36 @@ jobs:
                   assert "DuckDB is not installed" in str(error), str(error)
               else:
                   raise SystemExit("queried without DuckDB")
+
+          # The MotherDuck CLI checks settings without any driver. A local query needs DuckDB and
+          # pyarrow (motherduck); without DuckDB it exits 3, naming DuckDB.
+          from data_platform_connectors.cli import motherduck as motherduck_cli
+
+
+          def motherduck_command(argv):
+              """Run the MotherDuck CLI on neutral settings; return its exit status and report."""
+              output = io.StringIO()
+              status = 0
+              with contextlib.redirect_stdout(output):
+                  try:
+                      motherduck_cli.main(argv, environ=motherduck_environ)
+                  except SystemExit as error:
+                      status = error.code
+              return status, json.loads(output.getvalue())
+
+
+          motherduck_environ = {
+              "MOTHERDUCK_TOKEN": "example-header.example-payload.example-signature",
+              "MOTHERDUCK_DATABASE": "example_db",
+          }
+          status, report = motherduck_command(["check"])
+          assert (status, report["status"]) == (0, "valid"), report
+          if extra == "motherduck":
+              status, report = motherduck_command(["query", "--sql", "SELECT 6 * 7"])
+              assert (status, report["rows"]) == (0, [[42]]), report
+          elif extra != "duckdb":
+              status, report = motherduck_command(["query", "--sql", "SELECT 6 * 7"])
+              assert status == 3 and "DuckDB is not installed" in report["error"], report
 
           # A publication plan needs no driver; its Arrow table needs pyarrow (parquet,
           # motherduck, bigquery or gcp).

@@ -157,6 +157,7 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.document.mongodb.atlas",
         f"{PACKAGE}.document.mongodb.capabilities",
         f"{PACKAGE}.document.mongodb.quota",
+        f"{PACKAGE}.cli.mongodb",
         f"{PACKAGE}.analytical",
         f"{PACKAGE}.analytical.motherduck",
         f"{PACKAGE}.analytical.engine",
@@ -164,6 +165,7 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.analytical.motherduck.publication",
         f"{PACKAGE}.analytical.motherduck.capabilities",
         f"{PACKAGE}.analytical.motherduck.quota",
+        f"{PACKAGE}.cli.motherduck",
         f"{PACKAGE}.google",
         f"{PACKAGE}.google.auth",
         f"{PACKAGE}.google.bigquery",
@@ -292,6 +294,15 @@ def test_the_mongodb_capability_and_quota_modules_import_no_driver(name: str) ->
     assert f"{PACKAGE}.document.mongodb.store" in names
 
 
+def test_the_mongodb_cli_imports_no_driver() -> None:
+    """It reaches PyMongo through the document store and Atlas through ``urllib``."""
+    source = (SOURCE_ROOT / "cli" / "mongodb.py").read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    tops = {name.split(".", 1)[0] for name in names}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
+    assert f"{PACKAGE}.document.mongodb.store" in names
+
+
 @pytest.mark.parametrize("name", ["capabilities", "quota"])
 def test_the_google_capability_and_quota_modules_import_no_client_library(name: str) -> None:
     """They reach BigQuery and Firestore through the adapters they are given."""
@@ -400,6 +411,9 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
             "import importlib\nimportlib.import_module('pymongo')\n",
             f"{PACKAGE}.document.mongodb.quota",
         ),
+        ("import pymongo\n", f"{PACKAGE}.cli.mongodb"),
+        ("from bson import ObjectId\n", f"{PACKAGE}.cli.mongodb"),
+        ("import requests\n", f"{PACKAGE}.cli.mongodb"),
         ("import google.cloud.bigquery\n", f"{PACKAGE}.google.errors"),
         ("from google.auth import default\n", f"{PACKAGE}.google.project"),
         ("from google.cloud import pubsub_v1\n", f"{PACKAGE}.google"),
@@ -516,6 +530,9 @@ def test_the_scan_sees_the_dynamic_duckdb_and_pyarrow_imports(
         ("import pyarrow\n", f"{PACKAGE}.analytical.motherduck.account"),
         ("import pyarrow\n", f"{PACKAGE}.analytical.motherduck.quota"),
         ("def f():\n    import pyarrow\n", f"{PACKAGE}.analytical.motherduck"),
+        ("import duckdb\n", f"{PACKAGE}.cli.motherduck"),
+        ("import importlib\nimportlib.import_module('duckdb')\n", f"{PACKAGE}.cli.motherduck"),
+        ("import pyarrow\n", f"{PACKAGE}.cli.motherduck"),
         ("from pyarrow import parquet\n", f"{PACKAGE}.object_storage.s3"),
     ],
 )
@@ -523,6 +540,16 @@ def test_the_check_refuses_duckdb_and_pyarrow_outside_their_modules(
     source: str, module: str
 ) -> None:
     assert violations(source, module)
+
+
+def test_the_motherduck_cli_imports_no_driver() -> None:
+    """It reaches DuckDB through the engine and pyarrow through the publication, never directly."""
+    source = (SOURCE_ROOT / "cli" / "motherduck.py").read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    tops = {name.split(".", 1)[0] for name in names}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
+    expected = {f"{PACKAGE}.analytical.engine", f"{PACKAGE}.analytical.motherduck.publication"}
+    assert expected <= names
 
 
 def test_the_check_allows_duckdb_and_pyarrow_in_their_own_modules() -> None:

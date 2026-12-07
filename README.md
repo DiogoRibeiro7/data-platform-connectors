@@ -114,6 +114,14 @@ report needs none.
 The `cli` modules need no extra either, and the package installs no console script: each CLI is a
 plain `main(argv, environ=...)` that a deployment's own command line calls. `cli.tidb` connects
 through `relational.mysql.client`, so only its connecting commands need `mysql`.
+`cli.motherduck` imports no driver either: it reaches DuckDB only through `analytical.engine`, and
+pyarrow only through the engine and `analytical.motherduck.publication`. Its `check` and a
+`publish` preview need no extra, and the `motherduck` extra covers every other command.
+
+`cli.mongodb` connects through `document.mongodb.store`, so only the commands that open a
+database (`connect`, `capabilities`, `inspect`, `quota`, `publish --apply` and `reconcile`) need
+`mongodb`. `check` and a publication's preview need no extra, and `tier` and `access` reach the
+Atlas Administration API through `urllib`.
 
 `cli.google` and `cli.google_runtime` import no Google library either: they reach google-auth,
 google-cloud-bigquery, google-cloud-firestore and pyarrow only through the `google` modules,
@@ -143,6 +151,7 @@ exits 3 with the lab's sanitised error, "load credentials failed: google-auth is
 | `data_platform_connectors.cli.support` | the provider CLIs' shared pieces: the exit codes (`EXIT_CONFIGURATION` 2, `EXIT_DATABASE` 3, `EXIT_REJECTED` 4), `emit` (one JSON document, optionally kept in a file), `add_pin_arguments` (exact catalogue and Parquet pins, whose default `--cache-root` is `DEFAULT_CACHE`, [below](#the-cli-source-cache-has-a-neutral-default)), `install_source_resolver` and `pinned_source`, which resolves pins through the resolver a deployment installs, and `is_large` |
 | `data_platform_connectors.cli.config` | the configuration CLI, `main(argv, environ=...)`: `files`, `check` (a storage role or named settings, never a value), `roles`, and `providers` and `quota` over the provider registry ([below](#the-configuration-and-tidb-clis-read-the-provider-registry)) |
 | `data_platform_connectors.cli.tidb` | the TiDB CLI, `main(argv, environ=...)`: `check`, `connect`, `identities`, `capabilities`, `publish`, `verify`, `tiflash` and `quota`, each printing one value-free JSON document, with the administrator refused in GitHub Actions and exact pins resolved through `cli.support` |
+| `data_platform_connectors.cli.mongodb` | the MongoDB CLI, `main(argv, environ=..., driver=..., transport=...)`: `check`, `connect`, `tier`, `access` (one temporary access-list entry for one public address), `capabilities`, `inspect`, `quota`, `publish` and `reconcile`, each printing one value-free JSON document; hosted writes need the Free tier read through the Atlas Administration API and pass a quota gate, and exact pins are resolved through `cli.support` ([below](#the-mongodb-cli-reads-the-provider-registry)) |
 | `data_platform_connectors.cli.google` | the Google Cloud CLIs, `gcp_main` (`check`, `auth`, `health`, `capabilities`, `quota`), `bigquery_main` (`inspect`, `query-plan`, `query`, `publish`, `verify`, `publications`) and `firestore_main` (`inspect`, `query`, `publish`, `verify`), each `(argv, environ=..., hooks=...)` and printing one JSON document that never holds a token or a credential file; and `quota_gate`, the publications' quota gate, which refuses while a required figure is unmeasured or the gate stops the write |
 | `data_platform_connectors.cli.google_runtime` | what the three Google CLIs share: `Hooks` (every Google touchpoint, injectable), `Session` (Application Default Credentials under the credential policy, the billing state read once and enforced before any adapter opens, and the BigQuery and Firestore adapters), and `run` and `fail`, which map failures to sanitised JSON and the exit codes 2, 3 and 4 and close every session |
 | `data_platform_connectors.relational.postgresql.neon` | `neon_connection_urls`: the PostgreSQL URLs (`DATABASE_URL_UNPOOLED`, `DATABASE_URL`) from an explicit Neon-generated dotenv file, with errors that never echo a value |
@@ -159,6 +168,7 @@ exits 3 with the lab's sanitised error, "load credentials failed: google-auth is
 | `data_platform_connectors.analytical.motherduck.publication` | reconciled publication of one pinned table: a content-addressed `<table>__<Parquet SHA-256[:12]>` table created by one `CREATE TABLE ... AS SELECT` with explicit casts, reconciled in a separate session (schema, row count, key uniqueness, column profile, content SHA-256), then accepted in the `dpl_publications` ledger, with `published`, `reused` or `recovered` receipts; `latest_accepted` and `ledger_rows` read the ledger. The Arrow table needs the `motherduck` extra |
 | `data_platform_connectors.analytical.motherduck.capabilities` | `discover`, which probes one MotherDuck database through a remote and a hybrid engine (the server catalogue, the local policy's guard and SaaS-mode isolation, a JSON column, rollback and commit, a grouped aggregate, a local Arrow table joined to a remote table, `DOUBLE[]` vectors and `array_cosine_similarity`), records each probe as `verified` or `failed` with a value-free detail, and drops its `dpl_probe_*` tables; `Probes`, `ProbeResult` and `CapabilityReport`, whose `describe()` sets each outcome beside the registered provider's documented evidence ([below](#motherduck-capability-reports-need-a-registered-provider)); `VECTOR_SEED`, the seed of the probe vectors ([below](#motherduck-probe-vectors-have-a-neutral-seed)). The join probe needs the `motherduck` extra |
 | `data_platform_connectors.analytical.motherduck.quota` | `measure`: the storage (a lower bound, over the databases this login owns) and compute (estimated) figures SQL exposes, as core `Measurement`s, with users and service accounts unknown and any figure that cannot be read unknown, never zero; `activity`: this month's query count, execution time and transfer, observed, not metered |
+| `data_platform_connectors.cli.motherduck` | the MotherDuck CLI, `main(argv, environ=..., engines=...)`: `check`, `connect`, `capabilities`, `inspect`, `quota`, `publish` (a preview, or `--apply`), `reconcile`, `compare` and `query` (one read-only `SELECT` under an explicit policy, over exact pins or an accepted table if asked), each printing one JSON document and never the token, with exact pins resolved through `cli.support`; `query --parquet-out` writes through the exporter a deployment installs with `install_parquet_exporter` |
 | `data_platform_connectors.google.settings` | Google Cloud identifiers and policy (never credentials): the project, BigQuery (dataset, location, mode, byte ceiling), Firestore, Workload Identity Federation, inactive future services, and credential-like names in `.env.gcp` |
 | `data_platform_connectors.google.errors` | `GcpError` and `GcpPolicyError`; `sanitise`, `from_http` and `guard` turn any Google failure into an operation, a fixed category, the HTTP status and Google's reason code, never the original message; needs no Google library |
 | `data_platform_connectors.google.auth` | Application Default Credentials: `load_credentials` (refuses service account key files), `classify`, `verify` (reports a refresh and the token's lifetime, never the token) and `session_transport`; needs google-auth |
@@ -250,6 +260,14 @@ once at start-up (the lab will set its own). The CLIs only pass the path on to t
 resolver, which is what reads the cache. With the lab's value set, every output is the lab's own;
 [`tests/test_lab_compatibility_cli_tidb.py`](tests/test_lab_compatibility_cli_tidb.py) runs in
 that mode.
+
+`cli.motherduck` reads it in the same way: its `publish`, `reconcile` and `compare` take their
+pins from `add_pin_arguments`, and the default of its `query --cache-root` is
+`cli.support.DEFAULT_CACHE` as it stands when `main` builds the parser. The lab's
+`motherduck/cli.py` imported the value once, so a value set afterwards never reached `query`;
+with the lab's value set at start-up, both give the lab's default.
+[`tests/test_lab_compatibility_cli_motherduck.py`](tests/test_lab_compatibility_cli_motherduck.py)
+runs in that mode too.
 
 ## Provider registry
 
@@ -426,8 +444,26 @@ statement with its parameters, the cleanup, the reports, every error message and
 freezes them from the lab's own code at the source commit, against a recording engine with
 scripted faults, with the registry holding the documented profile, a deployment's verified
 provider, nothing, or another provider only. The lab's Parquet export of query results
-(`analytical/export.py`) and its `motherduck` command line, with the quota and capability
-commands and their tests, stay in the lab.
+(`analytical/export.py`) stays in the lab.
+
+The MotherDuck CLI (`cli.motherduck`) is the lab's `motherduck/cli.py`, with only its imports and
+the default of `query --cache-root` ([above](#the-cli-source-cache-has-a-neutral-default))
+changed. It stays plain functions, `main(argv, environ=..., engines=...)`, `default_engines`,
+`export_parquet` and the command functions, and this package installs no console script: the
+lab's `data-platform-lab motherduck` keeps calling it. Its module globals (`pinned_source`, which
+the lab's tests patch, and `_exporter`, which `install_parquet_exporter` sets) stay module
+globals with the same names. The verified Parquet export stays in the lab, whose entry point
+installs it; with no exporter installed, `query --parquet-out` raises the lab's `RuntimeError`.
+The `prog` string, every help text, message, warning, refusal and sanitised error, the exit
+codes, the JSON the commands print and write, and every statement the commands send through the
+engine are the lab's bytes:
+[`tests/test_lab_compatibility_cli_motherduck.py`](tests/test_lab_compatibility_cli_motherduck.py)
+freezes them in 90 cases, run against one in-memory DuckDB database behind recording stand-ins
+for MotherDuck's connections, from the same commit and on Python 3.11 to 3.14; only argparse's
+own usage wrapping and choice quoting are normalised, and the probe vectors come from a neutral
+seed. For the same reason the strings that name the lab are kept: the `prog` string
+`data-platform-lab motherduck`, the error without an exporter ("the data-platform-lab entry point
+installs one") and the token warning, which points to the lab's `docs/motherduck.md`.
 
 The Google Cloud modules (`google.errors`, `.auth`, `.project`, `.bigquery`, `.storage` and
 `.pubsub`) are copied the same way. Their `import_module` globals (in `google.auth`,
@@ -499,6 +535,23 @@ kept: the `prog` strings `data-platform-lab config` and `data-platform-lab tidb`
 no resolver is installed ("the data-platform-lab entry point installs one"), and the `--dataset`
 example `gdp-resilience.wdi_observations`.
 
+The MongoDB CLI (`cli.mongodb`) is the lab's `mongodb/cli.py`, with only its imports changed. It
+stays a plain function, `main(argv, environ=..., driver=..., transport=...)`, that the lab's
+`data-platform-lab mongodb` keeps calling, and its module globals `time` and `pinned_source` stay
+module globals with the same names. The `prog` string, every help text, message, refusal and
+sanitised error, the exit codes, the JSON the commands print and write, every call the CLI makes
+through PyMongo and every request it sends to the Atlas Administration API are the lab's bytes:
+[`tests/test_lab_compatibility_cli_mongodb.py`](tests/test_lab_compatibility_cli_mongodb.py)
+freezes them in 81 cases, run against recording stand-ins for PyMongo and for the Administration
+API's transport and `urlopen`, from the same commit and on Python 3.11 to 3.14, with the lab's
+`DEFAULT_CACHE` and vector seed set; with this package's defaults only the cache passed to the
+resolver and the probe vectors sent to the server change. The strings that name the lab are kept
+for the same reason: the `prog` string `data-platform-lab mongodb` and the module docstring that
+names it, and, from the modules the CLI calls, a local deployment's client `appname`
+`data-platform-lab` and the access-list comment `data-platform-lab CI runner (temporary)`. Two lab behaviours are kept as
+well: an abbreviated option of a command (`capabilities --wait 5`) is accepted, because only the
+top-level parser refuses abbreviations, and `publish --apply --batch-size 0` lets the
+publication's `ValueError` through instead of exiting with a JSON error.
 The Google Cloud CLI and its runtime (`cli.google` and `cli.google_runtime`) are the lab's
 `gcp/cli.py` and `gcp/runtime.py`, with only their imports changed; the lab's quota gate for
 publications, `quota_gate`, moved with them and is `cli.google.quota_gate`. They stay plain
@@ -566,6 +619,15 @@ A deployment registers its own `motherduck` provider before asking for a report,
 `providers.documented.MOTHERDUCK`, whose evidence is `documented` except for the document
 store, which it documents as `unsupported`.
 
+`cli.motherduck` reads the registry the same way: its `capabilities` describes the report through
+it, and its `quota` and the quota gate of `publish --apply` assess the figures with the registry's
+`assess`. With no `motherduck` registered, `capabilities` raises the `KeyError` above, and `quota`
+and `publish --apply` raise the registry's `KeyError` for the measurements, as the lab's would:
+
+```text
+KeyError: "Unknown provider 'motherduck' in measurements."
+```
+
 ### Google capability reports need registered providers
 
 `CapabilityReport.describe()` sets each probe's outcome beside the documented evidence of
@@ -598,6 +660,23 @@ registered, they raise the registry's `KeyError`, as the lab's would:
 KeyError: "Unknown provider 'tidb-starter' in measurements."
 ```
 
+### The MongoDB CLI reads the provider registry
+
+`cli.mongodb`'s `capabilities` describes its report through the registry
+([above](#mongodb-capability-reports-need-a-registered-provider)), and its `quota` and the quota
+gate of `publish --apply` assess the figures with the registry's `assess`, as the lab's read the
+lab's registry. With no `mongodb-atlas` registered, each raises the registry's `KeyError`, as the
+lab's would: `capabilities` the lookup error shown above, and `quota` and the gate
+
+```text
+KeyError: "Unknown provider 'mongodb-atlas' in measurements."
+```
+
+A local deployment reports as the provider `mongodb`. Its `quota` prints the lab's "local
+deployment" note and assesses nothing, but its `publish --apply` still runs the quota gate, which
+raises `KeyError` unless a registered `mongodb` provider declares the quotas the figures name.
+The lab's own local provider declares none, so there the command raises
+`KeyError: "mongodb has no quota named 'storage'."`, and so it does here.
 ### The Google CLI reads the provider registry
 
 `cli.google`'s `gcp capabilities` describes its report through the registry
