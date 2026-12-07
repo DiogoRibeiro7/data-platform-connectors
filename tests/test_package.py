@@ -39,6 +39,7 @@ from data_platform_connectors.analytical.motherduck import publication as mother
 from data_platform_connectors.analytical.motherduck import quota as motherduck_quota
 from data_platform_connectors.analytical.motherduck import settings as motherduck_settings
 from data_platform_connectors.cli import config as cli_config
+from data_platform_connectors.cli import motherduck as cli_motherduck
 from data_platform_connectors.cli import support as cli_support
 from data_platform_connectors.cli import tidb as cli_tidb
 from data_platform_connectors.document import publication
@@ -553,6 +554,26 @@ def test_motherduck_capabilities_and_quota_use_core_s_provider_model() -> None:
     for module in (motherduck_capabilities, motherduck_quota):
         assert vars(module)["PROVIDER_ID"] == motherduck_settings.PROVIDER_ID == "motherduck"
     assert motherduck_capabilities.VECTOR_SEED == "dpl-probe"
+
+
+def test_the_motherduck_cli_uses_core_the_registry_and_the_shared_support() -> None:
+    """Nothing is copied: the gate and errors are core's, the assessment the registry's."""
+    assert vars(cli_motherduck)["assess"] is provider_registry.assess
+    for name in ("Action", "gate"):
+        assert vars(cli_motherduck)[name] is getattr(core_providers, name), name
+    assert vars(cli_motherduck)["Rejected"] is core_errors.Rejected
+    assert vars(cli_motherduck)["PublicationError"] is core_tables.PublicationError
+    assert vars(cli_motherduck)["support"] is cli_support
+    for name in ("pinned_source", "emit", "add_pin_arguments", "is_large"):
+        assert vars(cli_motherduck)[name] is getattr(cli_support, name), name
+    assert "DEFAULT_CACHE" not in vars(cli_motherduck)  # read from ``support`` by each parser
+    for name in ("AnalyticalEngine", "AnalyticalError", "Policy"):
+        assert vars(cli_motherduck)[name] is getattr(analytical_engine, name), name
+    assert vars(cli_motherduck)["capabilities"] is motherduck_capabilities
+    assert vars(cli_motherduck)["quota"] is motherduck_quota
+    assert vars(cli_motherduck)["TablePlan"] is motherduck_publication.TablePlan
+    assert vars(cli_motherduck)["MotherDuckSettings"] is motherduck_settings.MotherDuckSettings
+    assert vars(cli_motherduck)["PROVIDER_ID"] == motherduck_settings.PROVIDER_ID
 
 
 def test_the_publication_contract_is_core_s() -> None:
