@@ -26,9 +26,10 @@ OPTIONAL_IMPORTS = {
     "botocore": frozenset({f"{PACKAGE}.object_storage.s3"}),
     "confluent_kafka": frozenset({f"{PACKAGE}.streaming.kafka"}),
     "psycopg": frozenset({f"{PACKAGE}.relational.postgresql.run_metadata"}),
-    "pyarrow": frozenset({f"{PACKAGE}.parquet"}),
+    "pyarrow": frozenset({f"{PACKAGE}.parquet", f"{PACKAGE}.analytical.motherduck.publication"}),
     "pymysql": frozenset({f"{PACKAGE}.relational.mysql.client"}),
     "pymongo": frozenset({f"{PACKAGE}.document.mongodb.store"}),
+    "duckdb": frozenset({f"{PACKAGE}.analytical.engine"}),
 }
 """Third-party top-level packages allowed only in the named modules (optional extras)."""
 REFUSED = (
@@ -128,6 +129,9 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.document.mongodb.atlas",
         f"{PACKAGE}.analytical",
         f"{PACKAGE}.analytical.motherduck",
+        f"{PACKAGE}.analytical.engine",
+        f"{PACKAGE}.analytical.motherduck.account",
+        f"{PACKAGE}.analytical.motherduck.publication",
         f"{PACKAGE}.google",
         f"{PACKAGE}.streaming",
         f"{PACKAGE}.streaming.kafka",
@@ -321,3 +325,50 @@ def test_the_check_allows_each_driver_in_its_own_module(driver: str, module: str
         "from data_platform_core.observability import RunMetadata\n"
     )
     assert violations(source, module) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "driver"),
+    [
+        (("analytical", "engine.py"), "duckdb"),
+        (("analytical", "motherduck", "publication.py"), "pyarrow"),
+    ],
+)
+def test_the_scan_sees_the_dynamic_duckdb_and_pyarrow_imports(
+    path: tuple[str, ...], driver: str
+) -> None:
+    source = SOURCE_ROOT.joinpath(*path).read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    assert driver in names
+
+
+@pytest.mark.parametrize(
+    ("source", "module"),
+    [
+        ("import duckdb\n", f"{PACKAGE}.analytical.motherduck.account"),
+        ("import duckdb\n", f"{PACKAGE}.analytical.motherduck.publication"),
+        ("import importlib\nimportlib.import_module('duckdb')\n", f"{PACKAGE}.analytical"),
+        ("from duckdb import connect\n", f"{PACKAGE}.analytical.motherduck.settings"),
+        ("import duckdb\n", f"{PACKAGE}.relational.postgresql.run_metadata"),
+        ("import pyarrow\n", f"{PACKAGE}.analytical.engine"),
+        ("import pyarrow\n", f"{PACKAGE}.analytical.motherduck.account"),
+        ("def f():\n    import pyarrow\n", f"{PACKAGE}.analytical.motherduck"),
+        ("from pyarrow import parquet\n", f"{PACKAGE}.object_storage.s3"),
+    ],
+)
+def test_the_check_refuses_duckdb_and_pyarrow_outside_their_modules(
+    source: str, module: str
+) -> None:
+    assert violations(source, module)
+
+
+def test_the_check_allows_duckdb_and_pyarrow_in_their_own_modules() -> None:
+    engine = "from importlib import import_module\nduckdb = import_module('duckdb')\n"
+    publication = (
+        "from importlib import import_module\n"
+        "pa = import_module('pyarrow')\n"
+        "from data_platform_core.tables import SourceTable\n"
+        "from data_platform_connectors.analytical.engine import AnalyticalEngine\n"
+    )
+    assert violations(engine, f"{PACKAGE}.analytical.engine") == []
+    assert violations(publication, f"{PACKAGE}.analytical.motherduck.publication") == []

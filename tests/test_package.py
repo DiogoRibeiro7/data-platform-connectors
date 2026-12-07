@@ -23,10 +23,13 @@ from data_platform_core.config import providers as core_providers
 from data_platform_core.documents import contracts as core_contracts
 from data_platform_core.metadata import store as core_metadata
 from data_platform_core.storage import store as core_store
+from data_platform_core.tables import SourceTable
 from dataexcept import DatabaseConnectionError, DependencyError
 
 import data_platform_connectors
 from data_platform_connectors import parquet
+from data_platform_connectors.analytical import engine as analytical_engine
+from data_platform_connectors.analytical.motherduck import publication as motherduck_publication
 from data_platform_connectors.document import publication
 from data_platform_connectors.document.mongodb import atlas as mongodb_atlas
 from data_platform_connectors.document.mongodb import settings as mongodb_settings
@@ -77,6 +80,11 @@ TIDB_READER = {
 MISSING_PYMONGO = "connect failed: PyMongo is not installed (poetry install --extras mongodb)."
 """The lab's message and error type, unchanged: a sanitised ``MongoStoreError``."""
 LOCAL_MONGODB = {"MONGODB_URI": "mongodb://localhost:27017/", "MONGODB_DATABASE": "example_db"}
+MISSING_DUCKDB = (
+    "connect failed under the local policy: DuckDB is not installed "
+    "(poetry install --extras motherduck, or analytics)."
+)
+"""The engine's error without DuckDB is the lab's ``AnalyticalError``, message unchanged."""
 
 
 def _run(script: str) -> subprocess.CompletedProcess[str]:
@@ -118,7 +126,8 @@ def test_the_distribution_offers_the_parquet_and_mysql_extras() -> None:
     """The lab's constraints: pyarrow as pyiceberg's pyarrow extra requires it, PyMySQL 1.x."""
     requirements = importlib.metadata.requires("data-platform-connectors") or []
     pyarrow = [item for item in requirements if item.startswith("pyarrow")]
-    assert pyarrow == ['pyarrow (>=17.0.0) ; extra == "parquet"']
+    assert len(pyarrow) == 1 and pyarrow[0].startswith("pyarrow (>=17.0.0) ; ")
+    assert 'extra == "parquet"' in pyarrow[0].split(" ; ", 1)[1].split(" or ")
     pymysql = [item for item in requirements if item.lower().startswith("pymysql")]
     assert pymysql == ['pymysql (>=1.1,<2.0) ; extra == "mysql"']
 
@@ -128,6 +137,19 @@ def test_the_distribution_offers_the_mongodb_extra() -> None:
     requirements = importlib.metadata.requires("data-platform-connectors") or []
     pymongo = [item for item in requirements if item.lower().startswith("pymongo")]
     assert pymongo == ['pymongo (>=4.10,<5.0) ; extra == "mongodb"']
+
+
+def test_the_distribution_offers_the_duckdb_and_motherduck_extras() -> None:
+    """The lab's DuckDB constraint (MotherDuck rejects 2.0.0); pyarrow for MotherDuck as well."""
+    requirements = importlib.metadata.requires("data-platform-connectors") or []
+    duckdb = [item for item in requirements if item.startswith("duckdb")]
+    assert len(duckdb) == 1 and duckdb[0].startswith("duckdb (>=2.0.1,<3.0) ; ")
+    markers = set(duckdb[0].split(" ; ", 1)[1].split(" or "))
+    assert markers == {'extra == "duckdb"', 'extra == "motherduck"'}
+    pyarrow = [item for item in requirements if item.startswith("pyarrow")]
+    assert len(pyarrow) == 1 and pyarrow[0].startswith("pyarrow (>=17.0.0) ; ")
+    markers = set(pyarrow[0].split(" ; ", 1)[1].split(" or "))
+    assert markers == {'extra == "parquet"', 'extra == "motherduck"'}
 
 
 @pytest.mark.parametrize("name", MODULES)
@@ -497,3 +519,76 @@ def test_the_document_contract_and_table_are_core_s() -> None:
     assert vars(mongodb_store)["LEDGER"] == publication.LEDGER == "dpl_publications"
     assert vars(mongodb_store)["MongoSettings"] is mongodb_settings.MongoSettings
     assert vars(mongodb_atlas)["AtlasApiSettings"] is mongodb_settings.AtlasApiSettings
+
+
+def test_every_module_imports_without_the_duckdb_and_motherduck_extras() -> None:
+    """Without DuckDB and pyarrow every module imports, and the engine names DuckDB."""
+    result = _run(
+        f"""
+        import importlib, sys
+        sys.modules["duckdb"] = None  # as if neither extra were installed
+        sys.modules["pyarrow"] = None
+        for name in sys.argv[1:]:
+            importlib.import_module(name)
+        from data_platform_connectors.analytical.engine import AnalyticalEngine, AnalyticalError
+        try:
+            AnalyticalEngine.local().query("SELECT 1")
+        except AnalyticalError as error:
+            assert str(error) == {MISSING_DUCKDB!r}, str(error)
+        else:
+            raise AssertionError("queried without DuckDB")
+        """
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_missing_duckdb_is_the_lab_s_analytical_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a DependencyError: the lab's sanitised error, raised before any connection."""
+    monkeypatch.setitem(sys.modules, "duckdb", None)
+    for engine in (
+        analytical_engine.AnalyticalEngine.local(),
+        analytical_engine.AnalyticalEngine(
+            analytical_engine.Policy.HYBRID, analytical_engine.local_connector()
+        ),
+    ):
+        with pytest.raises(analytical_engine.AnalyticalError) as error:
+            engine.query("SELECT 1")
+        assert str(error.value) == MISSING_DUCKDB
+        assert error.value.policy is analytical_engine.Policy.LOCAL
+        assert error.value.__cause__ is None and error.value.__suppress_context__
+
+
+def test_missing_pyarrow_fails_only_when_a_publication_builds_its_arrow_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Plans need no driver; the Arrow table imports pyarrow, as the lab does (no wrapper)."""
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    source = SourceTable(
+        dataset_id="example.table",
+        name="example_table",
+        columns=(("id", "BIGINT"),),
+        keys=("id",),
+        catalog_sha256="c" * 64,
+        parquet_sha256="d" * 64,
+        rows=((1,),),
+    )
+    plan = motherduck_publication.TablePlan.build(source, "example_db", "main")
+    assert plan.table == "example_table__dddddddddddd"
+    with pytest.raises(ModuleNotFoundError, match="pyarrow"):
+        plan.arrow_table()
+
+
+def test_the_duckdb_extra_provides_a_version_motherduck_accepts() -> None:
+    """DuckDB 2.x from 2.0.1; the local engine runs offline with its configuration locked."""
+    duckdb = pytest.importorskip("duckdb")
+    version = tuple(int(part) for part in duckdb.__version__.split(".")[:3])
+    assert (2, 0, 1) <= version < (3,)
+    with analytical_engine.AnalyticalEngine.local() as engine:
+        assert engine.scalar("SELECT current_setting('lock_configuration')") is True
+        assert engine.scalar("SELECT current_setting('allow_community_extensions')") is False
+
+
+def test_the_motherduck_extra_provides_the_arrow_types_publication_uses() -> None:
+    pyarrow = pytest.importorskip("pyarrow")
+    for name in motherduck_publication._TYPES.values():
+        assert callable(getattr(pyarrow, name, None)), name
