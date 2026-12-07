@@ -5,9 +5,12 @@ All notable changes to this package are recorded here. Versions follow semantic 
 
 ## [Unreleased]
 
-The provider registry and the documented provider profiles, extracted from `data-platform-lab`
-at the same source commit (see [PROVENANCE.md](PROVENANCE.md)). They use
-`data_platform_core.config.extensions`, new in core 0.2.0, which this package already requires.
+The provider registry and the documented provider profiles, and the lab's Parquet row reader
+and MySQL-protocol client and publication, extracted from `data-platform-lab` at the same source
+commit (see [PROVENANCE.md](PROVENANCE.md)). They use `data_platform_core.config.extensions` and
+core's table contract (`data_platform_core.tables`), both new in core 0.2.0, which this package
+already requires. Core's `tables` is identical to the lab's module at that commit, so the
+publication's `PublicationError` is core's.
 
 ### Added
 
@@ -26,7 +29,42 @@ at the same source commit (see [PROVENANCE.md](PROVENANCE.md)). They use
 - Byte-equality tests frozen from the lab: the provider report, capability listings, lookups and
   quota assessments and errors for the same registered providers, and the public facts and
   assessments of the lab's own registry, reproduced by the documented profiles.
-- The dependency boundary test covers `providers`: the standard library and core only.
+- `parquet`: `read_parquet_rows`, every row of one Parquet file in a table contract's column
+  order, behind the new `parquet` extra (`pyarrow >=17.0.0`, the constraint the lab gets
+  through pyiceberg's `pyarrow` extra).
+- Relational (`data_platform_connectors.relational`):
+  - `mysql.client`: `MySQLClient`, a pooled client for MySQL-protocol databases with explicit
+    transactions, value-free `MySQLError`s, identifier quoting and a read-only statement
+    check; its `pymysql_connector` needs the new `mysql` extra (`pymysql >=1.1,<2.0`);
+  - `mysql.types`: logical column types as MySQL/TiDB column types, and server types reduced to
+    families; needs no extra;
+  - `mysql.publication`: idempotent, content-addressed publication of one verified table
+    (`<name>__<sha256[:12]>`, then `_r2` to `_r9`) with the `dpl_publications` ledger,
+    `MySQLSink` and `MySQLVerifier`; it re-exports `read_parquet_rows` and loads no driver
+    itself.
+- Byte-equality tests frozen from the lab: the MySQL column types and families, the identifier,
+  value and statement helpers, the arguments `pymysql.connect` receives, every call, statement,
+  parameter and sanitised error of the client against a recording stand-in for PyMySQL, the
+  publication's table and ledger names, DDL, inserts, content hashes, plans, receipts and
+  refusals against an in-memory database, and the rows `read_parquet_rows` returns from small
+  Parquet files written by pyarrow.
+- The dependency boundary test covers `providers` (the standard library and core only) and allows
+  `pyarrow` only in `parquet` and `pymysql` only in `relational.mysql.client`;
+  `relational.mysql.types` and `relational.mysql.publication` import no driver. CI imports every
+  module from the wheel with each of the `parquet` and `mysql` extras too.
+
+### Kept from data-platform-lab
+
+- Without pyarrow, `read_parquet_rows` lets the `ModuleNotFoundError` through, and without
+  PyMySQL the connector raises the client's `MySQLError`, "connect failed: PyMySQL is not
+  installed (poetry install --extras tidb).", naming the lab's extra (here it is `mysql`). Both
+  are the lab's behaviour, unchanged.
+- The PyMySQL `program_name` connection attribute is `data-platform-lab`, as the lab's tests and
+  the session metadata TiDB has recorded expect, and the publication still asks an administrator
+  to remove orphaned tables "(tidb cleanup)".
+- The client takes its database from `TidbSettings`; with this package's TiDB settings there is
+  no default database (see 0.1.0), so `TIDB_DATABASE` must be set unless the caller sets
+  `relational.tidb.settings.DEFAULT_DATABASE`.
 
 ## [0.1.0] - 2026-12-07
 

@@ -12,14 +12,18 @@ driver.
 * :mod:`~data_platform_connectors.streaming` - the Kafka event broker (``kafka`` extra for the
   confluent-kafka client);
 * :mod:`~data_platform_connectors.relational` - TiDB settings (``relational.tidb.settings``),
-  Neon PostgreSQL URLs (``relational.postgresql.neon``) and the PostgreSQL run-metadata store
-  (``relational.postgresql.run_metadata``, ``postgresql`` extra for psycopg);
+  the MySQL-protocol client, column types and Parquet publication (``relational.mysql``,
+  ``mysql`` extra for PyMySQL), Neon PostgreSQL URLs (``relational.postgresql.neon``) and the
+  PostgreSQL run-metadata store (``relational.postgresql.run_metadata``, ``postgresql`` extra
+  for psycopg);
 * :mod:`~data_platform_connectors.document` - MongoDB settings
   (``document.mongodb.settings``);
 * :mod:`~data_platform_connectors.analytical` - MotherDuck settings
   (``analytical.motherduck.settings``);
 * :mod:`~data_platform_connectors.google` - Google Cloud project, BigQuery, Firestore and
   federation settings (``google.settings``);
+* :mod:`~data_platform_connectors.parquet` - the contract-checked Parquet row reader
+  (``parquet`` extra for pyarrow);
 * :mod:`~data_platform_connectors.vector` - provider-neutral vector validation, exact
   distances and deterministic synthetic vectors;
 * :mod:`~data_platform_connectors.providers` - the provider registry a deployment fills with

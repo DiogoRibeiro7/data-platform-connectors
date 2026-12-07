@@ -26,6 +26,8 @@ OPTIONAL_IMPORTS = {
     "botocore": frozenset({f"{PACKAGE}.object_storage.s3"}),
     "confluent_kafka": frozenset({f"{PACKAGE}.streaming.kafka"}),
     "psycopg": frozenset({f"{PACKAGE}.relational.postgresql.run_metadata"}),
+    "pyarrow": frozenset({f"{PACKAGE}.parquet"}),
+    "pymysql": frozenset({f"{PACKAGE}.relational.mysql.client"}),
 }
 """Third-party top-level packages allowed only in the named modules (optional extras)."""
 REFUSED = (
@@ -42,6 +44,7 @@ NO_EXTRA = (
     f"{PACKAGE}.document.mongodb.settings",
     f"{PACKAGE}.analytical.motherduck.settings",
     f"{PACKAGE}.google.settings",
+    f"{PACKAGE}.relational.mysql.types",
     f"{PACKAGE}.vector",
     f"{PACKAGE}.providers.registry",
     f"{PACKAGE}.providers.documented",
@@ -125,6 +128,10 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.streaming",
         f"{PACKAGE}.streaming.kafka",
         f"{PACKAGE}.providers",
+        f"{PACKAGE}.parquet",
+        f"{PACKAGE}.relational.mysql",
+        f"{PACKAGE}.relational.mysql.client",
+        f"{PACKAGE}.relational.mysql.publication",
         *NO_EXTRA,
     } <= modules
 
@@ -148,6 +155,32 @@ def test_the_scan_sees_the_dynamic_kafka_and_psycopg_imports(
     source = SOURCE_ROOT.joinpath(*path).read_text(encoding="utf-8")
     names = {name for _, name in _imported_names(ast.parse(source))}
     assert {driver, "dataexcept", "data_platform_core"} <= {name.split(".")[0] for name in names}
+
+
+@pytest.mark.parametrize(
+    ("path", "driver", "imports"),
+    [
+        (("parquet.py",), "pyarrow.parquet", {"data_platform_core.tables"}),
+        (
+            ("relational", "mysql", "client.py"),
+            "pymysql",
+            {"data_platform_connectors.relational.tidb.settings"},
+        ),
+    ],
+)
+def test_the_scan_sees_the_dynamic_pyarrow_and_pymysql_imports(
+    path: tuple[str, ...], driver: str, imports: set[str]
+) -> None:
+    source = SOURCE_ROOT.joinpath(*path).read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    assert {driver, *imports} <= names
+
+
+def test_the_mysql_publication_imports_no_driver() -> None:
+    """It reaches PyMySQL through the client and pyarrow through ``parquet``, never directly."""
+    source = (SOURCE_ROOT / "relational" / "mysql" / "publication.py").read_text(encoding="utf-8")
+    tops = {name.split(".", 1)[0] for _, name in _imported_names(ast.parse(source))}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
 
 
 @pytest.mark.parametrize("path", _sources(), ids=_module_name)
@@ -208,6 +241,17 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
         ("from pymongo import MongoClient\n", f"{PACKAGE}.providers.documented"),
         ("from .registry import PROVIDERS\n", f"{PACKAGE}.providers.documented"),
         ("import duckdb\n", f"{PACKAGE}.providers"),
+        ("import pymysql\n", f"{PACKAGE}.relational.mysql.publication"),
+        ("from pymysql import connect\n", f"{PACKAGE}.relational.mysql"),
+        ("import pymysql\n", f"{PACKAGE}.relational.mysql.types"),
+        ("import pymysql\n", f"{PACKAGE}.parquet"),
+        ("import pyarrow\n", f"{PACKAGE}.relational.mysql.client"),
+        (
+            "import importlib\nimportlib.import_module('pyarrow.parquet')\n",
+            f"{PACKAGE}.relational.mysql.publication",
+        ),
+        ("import pyarrow.parquet\n", f"{PACKAGE}.relational.mysql.types"),
+        ("import pyarrow\n", f"{PACKAGE}.object_storage.s3"),
     ],
 )
 def test_the_check_refuses_drivers_outside_their_extra_and_relative_imports(
@@ -236,11 +280,11 @@ def test_the_check_allows_the_standard_library_core_dataexcept_and_the_declared_
     [
         ("confluent_kafka", f"{PACKAGE}.streaming.kafka"),
         ("psycopg", f"{PACKAGE}.relational.postgresql.run_metadata"),
+        ("pyarrow.parquet", f"{PACKAGE}.parquet"),
+        ("pymysql", f"{PACKAGE}.relational.mysql.client"),
     ],
 )
-def test_the_check_allows_the_kafka_and_postgresql_drivers_in_their_own_module(
-    driver: str, module: str
-) -> None:
+def test_the_check_allows_each_driver_in_its_own_module(driver: str, module: str) -> None:
     source = (
         "from importlib import import_module\n"
         f"driver = import_module({driver!r})\n"

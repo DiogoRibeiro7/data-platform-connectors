@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib
 import json
 import pathlib
+import ssl
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -37,7 +39,7 @@ from data_platform_core.config import providers as core_providers
 from data_platform_core.config.errors import ConfigurationError
 from data_platform_core.config.extensions import ExtensionPoint
 
-from data_platform_connectors import vector
+from data_platform_connectors import parquet, vector
 from data_platform_connectors.analytical.motherduck import settings as motherduck
 from data_platform_connectors.document.mongodb import settings as mongodb
 from data_platform_connectors.google import settings as gcp
@@ -55,6 +57,9 @@ from data_platform_connectors.object_storage.s3 import S3BlobStore
 from data_platform_connectors.object_storage.selection import S3Storage
 from data_platform_connectors.providers import documented
 from data_platform_connectors.providers import registry as provider_registry
+from data_platform_connectors.relational.mysql import client as mysql_client
+from data_platform_connectors.relational.mysql import publication as mysql_publication
+from data_platform_connectors.relational.mysql import types as mysql_column_types
 from data_platform_connectors.relational.postgresql import neon, run_metadata
 from data_platform_connectors.relational.tidb import settings as tidb
 from data_platform_connectors.streaming import kafka as streaming_kafka
@@ -5239,6 +5244,3234 @@ def test_every_registry_scenario_is_frozen() -> None:
     assert set(EXAMPLE_REGISTRY_REPORTS["capabilities"]) == {
         item.value for item in core_providers.Capability
     }
+
+
+# MySQL publication and the Parquet row reader.
+#
+# The scenarios below drive relational.mysql (client, types and publication) and parquet: the
+# client and the publication against recording stand-ins for the pymysql module and for its
+# connections and cursors, and the row reader against small Parquet files written with pyarrow.
+# Each case is a log, in order, of every call made on the stand-ins (arguments shown by repr, a
+# TLS context by its settings) and of what each step returned or raised, or a table of inputs
+# and outcomes. The same code was run against the lab's mysql/client.py, mysql/types.py,
+# mysql/publication.py and parquet_rows.py, with config/tidb.py for the settings, at
+# SOURCE_COMMIT, and what it produced there is frozen in MYSQL_FROZEN.
+
+
+class _DriverError(Exception):
+    """Shaped like a PyMySQL error: ``args == (code, message)``."""
+
+
+MYSQL_SERVER_TEXT = "Access denied for user 'Ab12Cd34Ef56Gh7.root'@'10.0.0.1' (using password: YES)"
+"""Server text that a sanitised error must never repeat."""
+
+
+def _outcome(function: Callable[[], Any]) -> str:
+    """What ``function()`` returned or raised, as one log line."""
+    log = _Log()
+    log.step(function)
+    return log.log[0]
+
+
+def _tls(value: Any) -> Any:
+    """A TLS context as its settings (an ``ssl.SSLContext`` has no stable repr); else ``value``."""
+    if not isinstance(value, ssl.SSLContext):
+        return value
+    return _Shown(
+        f"SSLContext(protocol={value.protocol.name}, "
+        f"minimum_version={value.minimum_version.name}, "
+        f"maximum_version={value.maximum_version.name}, "
+        f"check_hostname={value.check_hostname}, verify_mode={value.verify_mode.name})"
+    )
+
+
+class _FakeCursor:
+    """A PyMySQL cursor of a :class:`_FakeMySQL` connection, recording into its log."""
+
+    def __init__(self, connection: _FakeMySQL) -> None:
+        self.connection = connection
+        self.rowcount = -1
+        self.rows: tuple[tuple[Any, ...], ...] = ()
+
+    def execute(self, *args: Any, **kwargs: Any) -> int:
+        self.connection.record("execute", *args, **kwargs)
+        results = self.connection.results
+        self.rows = tuple(results.pop(0)) if results else ()
+        self.rowcount = len(self.rows)
+        return self.rowcount
+
+    def executemany(self, *args: Any, **kwargs: Any) -> int:
+        self.connection.record("executemany", *args, **kwargs)
+        self.rowcount = len(args[1]) - self.connection.short_by
+        return self.rowcount
+
+    def fetchall(self, *args: Any, **kwargs: Any) -> tuple[tuple[Any, ...], ...]:
+        self.connection.record("fetchall", *args, **kwargs)
+        return self.rows
+
+    def close(self, *args: Any, **kwargs: Any) -> None:
+        self.connection.record("cursor.close", *args, **kwargs)
+
+
+class _FakeMySQL:
+    """A PyMySQL connection named ``name``, recording every call into ``log``.
+
+    Each ``execute`` on its cursors takes the next of ``results`` (no rows once they run out),
+    which ``fetchall`` returns; ``executemany`` reports ``short_by`` fewer rows than it got.
+    """
+
+    def __init__(
+        self,
+        log: _Log,
+        name: str,
+        results: list[list[tuple[Any, ...]]] | None = None,
+        short_by: int = 0,
+    ) -> None:
+        self.log = log
+        self.name = name
+        self.results: list[list[tuple[Any, ...]]] = [] if results is None else results
+        self.short_by = short_by
+
+    def record(self, method: str, *args: Any, **kwargs: Any) -> None:
+        self.log.record(f"{self.name}.{method}", *args, **kwargs)
+
+    def cursor(self, *args: Any, **kwargs: Any) -> _FakeCursor:
+        self.record("cursor", *args, **kwargs)
+        return _FakeCursor(self)
+
+    def begin(self, *args: Any, **kwargs: Any) -> None:
+        self.record("begin", *args, **kwargs)
+
+    def commit(self, *args: Any, **kwargs: Any) -> None:
+        self.record("commit", *args, **kwargs)
+
+    def rollback(self, *args: Any, **kwargs: Any) -> None:
+        self.record("rollback", *args, **kwargs)
+
+    def ping(self, *args: Any, **kwargs: Any) -> None:
+        self.record("ping", *args, **kwargs)
+
+    def close(self, *args: Any, **kwargs: Any) -> None:
+        self.record("close", *args, **kwargs)
+
+
+class _FakePyMySQL(_Log):
+    """The ``pymysql`` module: ``connect`` records its arguments and opens a connection."""
+
+    def connect(self, *args: Any, **kwargs: Any) -> _FakeMySQL:
+        self.record("connect", *args, **{key: _tls(item) for key, item in kwargs.items()})
+        return _FakeMySQL(self, "connection")
+
+
+def _mysql_client(modules: Any, log: _Log, *connections: _FakeMySQL, **options: Any) -> Any:
+    """A ``MySQLClient`` whose connector opens ``connections`` in turn, logging each."""
+    queue = list(connections)
+
+    def connect() -> _FakeMySQL:
+        connection = queue.pop(0)
+        connection.record("connect")
+        return connection
+
+    return modules.client.MySQLClient(connect, **options)
+
+
+# Types: logical column types (each as a plain and as a key column) and server column types.
+MYSQL_LOGICAL_TYPES = [
+    "VARCHAR",
+    "varchar",
+    " Varchar ",
+    "SMALLINT",
+    "INTEGER",
+    "integer",
+    "BIGINT",
+    "DOUBLE",
+    "DATE",
+    "BOOLEAN",
+    "TIMESTAMP",
+    "JSON",
+    "DECIMAL(18, 3)",
+    "decimal(18,3)",
+    "DECIMAL(18,  3)",
+    "DECIMAL(65,30)",
+    "DECIMAL(65,0)",
+    "DECIMAL(1,1)",
+    "DECIMAL(01,0)",
+    "DECIMAL(66,2)",
+    "DECIMAL(0,0)",
+    "DECIMAL(10,11)",
+    "DECIMAL(100,2)",
+    "DECIMAL(5)",
+    "DECIMAL",
+    "INT",
+    "FLOAT",
+    "TEXT",
+    "DATETIME",
+    "GEOMETRY",
+    "VECTOR(8)",
+    "",
+]
+MYSQL_COLUMN_TYPES = [
+    "int(11)",
+    "INT",
+    "int unsigned",
+    "tinyint(1)",
+    "TINYINT(1)",
+    "tinyint(4)",
+    "tinyint(1) unsigned",
+    "boolean",
+    "bool",
+    " BOOLEAN ",
+    "varchar(255)",
+    "VARCHAR(255)",
+    "char(64)",
+    "text",
+    "tinytext",
+    "mediumtext",
+    "longtext",
+    "smallint(6)",
+    "mediumint(9)",
+    "bigint(20) unsigned",
+    "integer",
+    "double",
+    "double(10,2)",
+    "float",
+    "real",
+    "decimal(18,3)",
+    "date",
+    "datetime(6)",
+    "timestamp",
+    "json",
+    "vector(8)",
+    "blob",
+    "time",
+    "year(4)",
+    "enum('a','b')",
+    "",
+]
+
+
+def mysql_types(modules: Any, root: Path) -> dict[str, Any]:
+    """``mysql_type`` as a plain and as a key column, ``family`` and the key length."""
+    types = modules.types
+    return {
+        "mysql_type": {
+            logical: _outcome(partial(types.mysql_type, logical)) for logical in MYSQL_LOGICAL_TYPES
+        },
+        "mysql_type, key column": {
+            logical: _outcome(partial(types.mysql_type, logical, key=True))
+            for logical in MYSQL_LOGICAL_TYPES
+        },
+        "family": {column_type: types.family(column_type) for column_type in MYSQL_COLUMN_TYPES},
+        "key_varchar": {"KEY_VARCHAR": types.KEY_VARCHAR},
+    }
+
+
+# Client helpers: identifiers, the read-only statement check, error sanitising and conversion.
+MYSQL_IDENTIFIERS = [
+    "observations__0123456789ab",
+    "observations__0123456789ab_r9",
+    "a",
+    "_x",
+    "A1_b2",
+    "x" * 64,
+    "x" * 65,
+    "",
+    "1abc",
+    "a`b",
+    "a b",
+    "a-b",
+    "a.b",
+    "t; DROP",
+    "naïve",
+    "a\n",
+]
+MYSQL_READ_CHECKS = [
+    "SELECT 1",
+    "select 1",
+    "SELECT 1;",
+    "SELECT 1 ;  ",
+    "SELECT 1;;",
+    "  /* note */ select * from t where a = %s;",
+    "/* a */ -- b\n# c\nSELECT 1",
+    "-- comment\nSHOW TABLES",
+    "SHOW CREATE TABLE t",
+    "SHOW TABLES; DROP TABLE t",
+    "WITH x AS (SELECT 1) SELECT * FROM x",
+    "WITH x AS (SELECT 1) DELETE FROM t",
+    "WITH x AS (SELECT 1) SELECT * FROM x FOR UPDATE",
+    "EXPLAIN SELECT * FROM t",
+    "EXPLAIN",
+    "EXPLAIN DELETE FROM t",
+    "EXPLAIN FORMAT=JSON SELECT 1",
+    "EXPLAIN ANALYZE SELECT * FROM t",
+    "explain analyze select 1",
+    "EXPLAIN ANALYZE",
+    "EXPLAIN ANALYZE DELETE FROM t",
+    "EXPLAIN ANALYZE SELECT 1 FOR UPDATE",
+    "EXPLAIN ANALYZE EXPLAIN ANALYZE SELECT 1",
+    "DESCRIBE t",
+    "DESC t",
+    "INSERT INTO t VALUES (1)",
+    "UPDATE t SET a = 1",
+    "REPLACE INTO t VALUES (1)",
+    "SELECT 1; DROP TABLE t",
+    "SELECT * FROM t FOR UPDATE",
+    "SELECT * FROM t FOR SHARE",
+    "SELECT * FROM t LOCK IN SHARE MODE",
+    "SELECT * INTO OUTFILE '/tmp/x' FROM t",
+    "SELECT * INTO DUMPFILE '/tmp/x' FROM t",
+    "SELECT 'insert' AS x",
+    "SELECT `update` FROM t",
+    "SELECT * FROM t WHERE a = ';'",
+    "SELECT GET_LOCK('a', 1)",
+    "SET SESSION x = 1",
+    "CALL p()",
+    "LOAD DATA INFILE 'x' INTO TABLE t",
+    "HANDLER t OPEN",
+    "TABLE t",
+    "VALUES ROW(1)",
+    "(SELECT 1)",
+    "SELECT\n1",
+    "/* only a comment */",
+    "",
+    "  ",
+]
+MYSQL_ERROR_CODES = [
+    1040,
+    1044,
+    1045,
+    1049,
+    1050,
+    1054,
+    1062,
+    1064,
+    1105,
+    1142,
+    1143,
+    1146,
+    1205,
+    1213,
+    1227,
+    1290,
+    1366,
+    1406,
+    1451,
+    2003,
+    2005,
+    2006,
+    2013,
+    3024,
+    8004,
+    8022,
+    8028,
+    9007,
+    0,
+    1,
+    -1,
+    1048,
+    2002,
+    99999,
+]
+MYSQL_FAILURES: dict[str, Exception] = {
+    "no code": _DriverError(MYSQL_SERVER_TEXT),
+    "no arguments": _DriverError(),
+    "code as text": _DriverError("1045", MYSQL_SERVER_TEXT),
+    "code True": _DriverError(True, MYSQL_SERVER_TEXT),
+    "ssl error": ssl.SSLError("handshake failure"),
+    "ssl error with a number": ssl.SSLError(1, "handshake failure"),
+    "certificate": ssl.SSLCertVerificationError("certificate verify failed"),
+    "timeout": TimeoutError("timed out after 10 s"),
+    "connection reset": ConnectionResetError("reset by 10.0.0.1"),
+    "connection refused with errno": ConnectionRefusedError(111, "refused by 10.0.0.1"),
+    "os error": OSError("no route to 10.0.0.1"),
+    "value error": ValueError(MYSQL_SERVER_TEXT),
+    "key error": KeyError("password"),
+    "runtime error": RuntimeError(),
+}
+MYSQL_INTEGERS: list[tuple[Any, int | None]] = [
+    (0, None),
+    (12, None),
+    (-3, None),
+    (2**70, None),
+    (Decimal("12"), None),
+    (Decimal("12.000"), None),
+    (Decimal("-0"), None),
+    (Decimal("1.5"), None),
+    ("42", None),
+    ("-7", None),
+    ("007", None),
+    ("--7", None),
+    (" 7", None),
+    ("1.0", None),
+    ("x", None),
+    ("", None),
+    (True, None),
+    (False, None),
+    (1.0, None),
+    (1.5, None),
+    (None, None),
+    (None, 0),
+    (None, 5),
+    (7, 5),
+    ("", 5),
+    (b"1", None),
+]
+MYSQL_TIMEOUTS: list[dict[str, Any]] = [
+    {},
+    {"statement_ms": 5_000, "lock_wait_seconds": 7},
+    {
+        "connect_seconds": 1,
+        "read_seconds": 2,
+        "write_seconds": 3,
+        "statement_ms": 86_400_000,
+        "lock_wait_seconds": 1,
+    },
+    {"connect_seconds": 0},
+    {"read_seconds": -1},
+    {"write_seconds": 86_400_001},
+    {"statement_ms": True},
+    {"lock_wait_seconds": 1.5},
+    {"connect_seconds": "10"},
+]
+
+
+def _init_command(client: Any, limits: dict[str, Any]) -> Any:
+    return client.Timeouts(**limits).init_command()
+
+
+def _sanitised(modules: Any, operation: str, error: Exception) -> str:
+    result = modules.client.sanitise(operation, error)
+    return f"{type(result).__name__}: {result}"
+
+
+def mysql_helpers(modules: Any, root: Path) -> dict[str, Any]:
+    """Identifier quoting, the read-only check, sanitised errors, ``as_int`` and timeouts."""
+    client = modules.client
+    error = client.MySQLError("query", "a category", 1205)
+    violation = client.ReadOnlyViolation()
+    return {
+        "quote_identifier": {
+            name: _outcome(partial(client.quote_identifier, name)) for name in MYSQL_IDENTIFIERS
+        },
+        "is_read_only_statement": {
+            sql: client.is_read_only_statement(sql) for sql in MYSQL_READ_CHECKS
+        },
+        "sanitise codes": {
+            code: _sanitised(modules, "query", _DriverError(code, MYSQL_SERVER_TEXT))
+            for code in MYSQL_ERROR_CODES
+        },
+        "sanitise other errors": {
+            name: _sanitised(modules, "connect", failure)
+            for name, failure in MYSQL_FAILURES.items()
+        },
+        "sanitise passes a MySQLError through": [client.sanitise("other", error) is error],
+        "errors": [
+            [type(error).__name__, str(error), error.operation, error.category, error.code],
+            [str(client.MySQLError("connect", "timed out")), client.MySQLError("x", "y").code],
+            [
+                type(violation).__name__,
+                isinstance(violation, client.MySQLError),
+                isinstance(error, RuntimeError),
+                str(violation),
+                violation.operation,
+                violation.category,
+                violation.code,
+            ],
+        ],
+        "as_int": [
+            [
+                repr(value),
+                default,
+                _outcome(
+                    partial(client.as_int, value)
+                    if default is None
+                    else partial(client.as_int, value, default=default)
+                ),
+            ]
+            for value, default in MYSQL_INTEGERS
+        ],
+        "timeouts": [
+            [
+                limits,
+                _outcome(partial(client.Timeouts, **limits)),
+                _outcome(partial(_init_command, client, limits)),
+            ]
+            for limits in MYSQL_TIMEOUTS
+        ],
+    }
+
+
+# Connecting: the pymysql.connect arguments for TiDB settings, and every connection failure.
+MYSQL_CONNECTIONS: dict[str, tuple[str, dict[str, str], dict[str, int] | None, bool]] = {
+    "cloud reader": ("reader", TIDB_BASE, None, True),
+    "cloud writer, own timeouts": (
+        "writer",
+        TIDB_BASE,
+        {
+            "connect_seconds": 3,
+            "read_seconds": 30,
+            "write_seconds": 40,
+            "statement_ms": 5_000,
+            "lock_wait_seconds": 7,
+        },
+        True,
+    ),
+    "administrator without a database": ("admin", TIDB_BASE, None, False),
+    "other host": (
+        "reader",
+        _with(TIDB_BASE, TIDB_HOST="db.example.org", TIDB_PORT="3306", TIDB_READER_USER="reader"),
+        None,
+        True,
+    ),
+    "loopback without TLS": (
+        "reader",
+        _with(
+            TIDB_BASE,
+            TIDB_HOST="127.0.0.1",
+            TIDB_PORT="4001",
+            TIDB_SSL_VERIFY_CERT="false",
+            TIDB_SSL_VERIFY_IDENTITY="false",
+            TIDB_READER_USER="reader",
+        ),
+        None,
+        True,
+    ),
+    "loopback, TLS without host-name verification": (
+        "writer",
+        _with(
+            TIDB_BASE, TIDB_HOST="localhost", TIDB_SSL_VERIFY_IDENTITY="no", TIDB_WRITER_USER="w"
+        ),
+        None,
+        False,
+    ),
+}
+MYSQL_CONNECT_FAILURES: dict[str, Exception] = {
+    "access denied": _DriverError(1045, MYSQL_SERVER_TEXT),
+    "unknown host": _DriverError(2005, MYSQL_SERVER_TEXT),
+    "certificate": ssl.SSLCertVerificationError("certificate verify failed"),
+    "timeout": TimeoutError(),
+    "network": OSError("no route to 10.0.0.1"),
+    "driver bug": TypeError("connect() got an unexpected keyword argument"),
+}
+
+
+def _connector(modules: Any, role: str, environ: dict[str, str], *args: Any, **kwargs: Any) -> Any:
+    settings = modules.tidb.resolve_tidb(modules.tidb.TidbRole(role), environ=environ)
+    return modules.client.pymysql_connector(settings, *args, **kwargs)
+
+
+def _connect_log(
+    connector: Any, provided: _FakePyMySQL | None, log: _Log, client: Any
+) -> list[str]:
+    with _patched(client, log.importer(provided)):
+        log.step(connector)
+    return log.log
+
+
+def mysql_connect(modules: Any, root: Path) -> dict[str, Any]:
+    """How ``pymysql_connector`` loads PyMySQL, what it passes to ``connect`` and its errors."""
+    cases: dict[str, Any] = {}
+    for name, (role, environ, limits, use_database) in MYSQL_CONNECTIONS.items():
+        timeouts = None if limits is None else modules.client.Timeouts(**limits)
+        connector = _connector(modules, role, environ, timeouts, use_database=use_database)
+        pymysql = _FakePyMySQL()
+        cases[name] = _connect_log(connector, pymysql, pymysql, modules.client)
+    for name, failure in MYSQL_CONNECT_FAILURES.items():
+        pymysql = _FakePyMySQL()
+        pymysql.failures["connect"] = failure
+        connector = _connector(modules, "reader", TIDB_BASE)
+        log = _connect_log(connector, pymysql, pymysql, modules.client)
+        # The connect arguments are those of "cloud reader": the call is shown without them.
+        cases[f"fails: {name}"] = [
+            "connect(...)" if line.startswith("connect(") else line for line in log
+        ]
+    connector = _connector(modules, "reader", TIDB_BASE)
+    cases["PyMySQL missing"] = _connect_log(connector, None, _Log(), modules.client)
+    return cases
+
+
+# The client: transactions, pooling, batches and introspection over recording connections.
+
+
+def _client_case(
+    modules: Any,
+    act: Callable[[_Log, Any], Any],
+    results: list[list[tuple[Any, ...]]] | None = None,
+    failures: dict[str, Exception] | None = None,
+    short_by: int = 0,
+    **options: Any,
+) -> list[str]:
+    """Run ``act(log, client)``; the client opens ``c1`` then ``c2``, which share ``results``."""
+    log = _Log()
+    log.failures.update(failures or {})
+    shared = [] if results is None else results
+    first = _FakeMySQL(log, "c1", shared, short_by)
+    second = _FakeMySQL(log, "c2", shared, short_by)
+    act(log, _mysql_client(modules, log, first, second, **options))
+    return log.log
+
+
+def _steps(*acts: Callable[[Any], Any]) -> Callable[[_Log, Any], None]:
+    """Run each of ``acts`` on the client as one logged step."""
+
+    def run(log: _Log, client: Any) -> None:
+        for act in acts:
+            log.step(partial(act, client))
+
+    return run
+
+
+def _nested(client: Any) -> list[int]:
+    with client.transaction() as outer:
+        counts = [outer.execute("SELECT 1")]
+        with client.transaction() as inner:
+            counts.append(inner.execute("SELECT 2"))
+    return counts
+
+
+def _fails_inside(client: Any) -> None:
+    with client.transaction() as transaction:
+        transaction.execute("INSERT INTO `t` VALUES (%s)", (1,))
+        raise LookupError("raised by the caller")
+
+
+def _in_one_transaction(client: Any) -> list[Any]:
+    with client.transaction() as transaction:
+        return [
+            transaction.execute("INSERT INTO `t` VALUES (%s, %s)", [1, "a"]),
+            transaction.query("SELECT `a` FROM `t` WHERE `b` = %s", ("x",)),
+            transaction.insert_many("t", ("a", "b"), [(2, "b"), (3, None)]),
+            transaction.insert_many("t", ("a",), []),
+        ]
+
+
+MYSQL_BATCH = [(index, f"v{index}") for index in range(5)]
+
+
+def mysql_client_calls(modules: Any, root: Path) -> dict[str, Any]:
+    """Every call the client makes on its connections, and what each operation returns."""
+    gone = _DriverError(2006, MYSQL_SERVER_TEXT)
+    denied = _DriverError(1142, MYSQL_SERVER_TEXT)
+
+    def batch_sizes() -> list[str]:
+        """``insert_batches`` with invalid batch sizes: refused before any connection."""
+        log = _Log()
+        client = _mysql_client(modules, log)
+        for size in (0, 10_001, True, 2.0, None):
+            log.step(partial(client.insert_batches, "events", ("id",), [(1,)], batch_size=size))
+        return log.log
+
+    def pool_sizes() -> list[str]:
+        return [
+            _outcome(partial(modules.client.MySQLClient, _FakeMySQL, pool_size=size))
+            for size in (0, 1, 16, 17, True, 2.0)
+        ]
+
+    return {
+        "query": _client_case(modules, _steps(lambda c: c.query("SELECT 1")), [[(1,)]]),
+        "query with parameters": _client_case(
+            modules,
+            _steps(lambda c: c.query("SELECT `a` FROM `t` WHERE `b` = %s AND `c` = %s", ("x", 2))),
+            [[("v", None), ("w", 1.5)]],
+        ),
+        "execute": _client_case(
+            modules, _steps(lambda c: c.execute("CREATE TABLE `t` (`a` INT)")), [[]]
+        ),
+        "one transaction": _client_case(modules, _steps(_in_one_transaction), [[], [("z",)]]),
+        "pooled connection reused": _client_case(
+            modules,
+            _steps(lambda c: c.query("SELECT 1"), lambda c: c.query("SELECT 2")),
+            [[(1,)], [(2,)]],
+        ),
+        "broken idle connection replaced": _client_case(
+            modules,
+            _steps(lambda c: c.execute("SELECT 1"), lambda c: c.execute("SELECT 2")),
+            failures={"c1.ping": gone},
+        ),
+        "pool keeps at most pool_size": _client_case(
+            modules,
+            _steps(_nested, lambda c: c.query("SELECT 3"), lambda c: c.close()),
+            pool_size=1,
+        ),
+        "close then reconnect": _client_case(
+            modules,
+            _steps(
+                lambda c: c.query("SELECT 1"),
+                lambda c: c.close(),
+                lambda c: c.close(),
+                lambda c: c.query("SELECT 2"),
+            ),
+        ),
+        "statement failure": _client_case(
+            modules,
+            _steps(
+                lambda c: c.execute("INSERT INTO `t` VALUES (1)"), lambda c: c.query("SELECT 1")
+            ),
+            failures={"c1.execute": denied},
+        ),
+        "query failure": _client_case(
+            modules,
+            _steps(lambda c: c.query("SELECT 1")),
+            failures={"c1.fetchall": ConnectionResetError("reset by 10.0.0.1")},
+        ),
+        "begin failure": _client_case(
+            modules,
+            _steps(lambda c: c.query("SELECT 1"), lambda c: c.query("SELECT 2")),
+            failures={"c1.begin": _DriverError(2013, MYSQL_SERVER_TEXT)},
+        ),
+        "cursor failure": _client_case(
+            modules,
+            _steps(lambda c: c.query("SELECT 1")),
+            failures={"c1.cursor": ssl.SSLError("bad record mac")},
+        ),
+        "commit failure": _client_case(
+            modules,
+            _steps(
+                lambda c: c.execute("INSERT INTO `t` VALUES (1)"), lambda c: c.query("SELECT 1")
+            ),
+            failures={"c1.commit": _DriverError(8022, MYSQL_SERVER_TEXT)},
+        ),
+        "rollback failure": _client_case(
+            modules,
+            _steps(
+                lambda c: c.execute("INSERT INTO `t` VALUES (1)"), lambda c: c.query("SELECT 1")
+            ),
+            failures={"c1.execute": _DriverError(1205, MYSQL_SERVER_TEXT), "c1.rollback": gone},
+        ),
+        "cursor close failure": _client_case(
+            modules,
+            _steps(lambda c: c.query("SELECT 1"), lambda c: c.query("SELECT 2")),
+            [[(1,)], [(2,)]],
+            failures={"c1.cursor.close": OSError("closed")},
+        ),
+        "connection close failure": _client_case(
+            modules,
+            _steps(lambda c: c.query("SELECT 1"), lambda c: c.close()),
+            failures={"c1.close": OSError("closed")},
+        ),
+        "the caller's error rolls back": _client_case(modules, _steps(_fails_inside)),
+        "read-only client": _client_case(
+            modules,
+            _steps(
+                lambda c: c.execute("DELETE FROM `t`"),
+                lambda c: c.query("SELECT 1 FOR UPDATE"),
+                lambda c: c.insert_batches("t", ("a",), [(1,)]),
+                lambda c: c.query("SELECT 1"),
+                lambda c: c.execute("SHOW TABLES"),
+                lambda c: c.read_only,
+            ),
+            [[(1,)]],
+            read_only=True,
+        ),
+        "without the statement check": _client_case(
+            modules,
+            _steps(
+                lambda c: c.without_statement_check().read_only,
+                lambda c: c.without_statement_check().execute("DELETE FROM `t`"),
+            ),
+            read_only=True,
+        ),
+        "insert batches": _client_case(
+            modules,
+            _steps(
+                lambda c: c.insert_batches("events", ("id", "label"), MYSQL_BATCH, batch_size=2)
+            ),
+        ),
+        "insert batches, default size": _client_case(
+            modules,
+            _steps(lambda c: c.insert_batches("events", ["id", "label"], MYSQL_BATCH[:3])),
+        ),
+        "insert batches, short count": _client_case(
+            modules,
+            _steps(lambda c: c.insert_batches("events", ("id", "label"), MYSQL_BATCH)),
+            short_by=1,
+        ),
+        "insert batches, server failure": _client_case(
+            modules,
+            _steps(lambda c: c.insert_batches("events", ("id", "label"), MYSQL_BATCH)),
+            failures={"c1.executemany": _DriverError(1062, MYSQL_SERVER_TEXT)},
+        ),
+        "insert batches, no rows": _client_case(
+            modules, _steps(lambda c: c.insert_batches("events", ("id",), []))
+        ),
+        "insert batches, invalid identifier": _client_case(
+            modules,
+            _steps(
+                lambda c: c.insert_batches("bad name", ("id",), [(1,)]),
+                lambda c: c.insert_batches("events", ("id", "a`b"), [(1, 2)]),
+            ),
+        ),
+        "insert batches, invalid sizes": batch_sizes(),
+        "invalid pool sizes": pool_sizes(),
+        "server version": _client_case(
+            modules,
+            _steps(lambda c: c.server_version()),
+            [[("8.0.11-TiDB-v8.5.3-serverless", "ignored")]],
+        ),
+        "tables": _client_case(
+            modules,
+            _steps(lambda c: c.tables(), lambda c: c.tables()),
+            [
+                [("t1", 10, 2048, 0), ("t2", None, None, None), (b"t3", Decimal("5"), "7", 1)],
+                [],
+            ],
+        ),
+        "tables, non-integer size": _client_case(
+            modules, _steps(lambda c: c.tables()), [[("t1", 1.5, 0, 0)]]
+        ),
+        "table exists": _client_case(
+            modules,
+            _steps(
+                lambda c: c.table_exists("t1"),
+                lambda c: c.table_exists("t2"),
+                lambda c: c.table_exists("t3"),
+                lambda c: c.table_exists("bad name"),
+                lambda c: c.table_exists("t4"),
+            ),
+            [[(1,)], [(0,)], [(Decimal("1"),)], [(2,)]],
+        ),
+        "columns": _client_case(
+            modules,
+            _steps(lambda c: c.columns("t1"), lambda c: c.columns("bad name")),
+            [[("id", "INT"), ("Name", "VARCHAR(255)"), (b"raw", b"BLOB")]],
+        ),
+    }
+
+
+# Publication: plans, the acceptance ledger and every publish outcome, over a writer and a
+# reader connection.
+MYSQL_PARQUET = "0123456789abcdef" * 4
+MYSQL_SOURCES: dict[str, dict[str, Any]] = {
+    "observations": {
+        "dataset_id": "example-dataset.observations",
+        "name": "observations",
+        "columns": (
+            ("indicator", "VARCHAR"),
+            ("country_iso3", "VARCHAR"),
+            ("year", "INTEGER"),
+            ("value", "DOUBLE"),
+            ("reference_date", "DATE"),
+        ),
+        "keys": ("indicator", "country_iso3", "year"),
+        "catalog_sha256": "c" * 64,
+        "parquet_sha256": MYSQL_PARQUET,
+        "rows": (
+            ("IND.A", "AAA", 2020, 228000000000.0, date(2020, 12, 31)),
+            ("IND.A", "AAA", 2021, 0.1, date(2021, 12, 31)),
+            ("IND.B", "BBB", 2020, None, date(2020, 12, 31)),
+        ),
+    },
+    "measurements": {
+        "dataset_id": "example_2.measurements-v1",
+        "name": "measurements",
+        "columns": (
+            ("id", "BIGINT"),
+            ("code", "varchar"),
+            ("label", "VARCHAR"),
+            ("small", "SMALLINT"),
+            ("flag", "BOOLEAN"),
+            ("amount", "DECIMAL(18, 3)"),
+            ("ratio", "DOUBLE"),
+            ("day", "DATE"),
+            ("at", "TIMESTAMP"),
+            ("doc", "JSON"),
+            ("n", "INTEGER"),
+        ),
+        "keys": ("id", "code"),
+        "catalog_sha256": "0" * 64,
+        "parquet_sha256": "f" * 64,
+        "rows": (
+            (
+                1,
+                "a",
+                "first",
+                3,
+                True,
+                Decimal("1.500"),
+                -0.0,
+                date(2026, 1, 2),
+                datetime(2026, 1, 2, 3, 4, 5, 6),
+                '{"k": [1, 2]}',
+                None,
+            ),
+            (
+                2,
+                "é",
+                None,
+                -32768,
+                False,
+                Decimal("-0.001"),
+                1e-300,
+                date(1970, 1, 1),
+                datetime(1970, 1, 1),
+                "null",
+                2147483647,
+            ),
+        ),
+    },
+    "one column": {
+        "dataset_id": "x",
+        "name": "t",
+        "columns": (("k", "INTEGER"),),
+        "keys": ("k",),
+        "catalog_sha256": "a" * 64,
+        "parquet_sha256": "b" * 64,
+        "rows": (),
+    },
+    "longest name": {
+        "dataset_id": "a" * 128,
+        "name": "n" * 47,
+        "columns": (("k", "varchar"), ("v", "decimal(65,30)")),
+        "keys": ("k",),
+        "catalog_sha256": "1" * 64,
+        "parquet_sha256": "2" * 64,
+        "rows": (("\U0001f600", Decimal("1E+2")),),
+    },
+}
+# How a server describes the published columns, and returns the measurements rows.
+MYSQL_SERVER_COLUMNS: dict[str, list[tuple[Any, ...]]] = {
+    "observations": [
+        ("indicator", "varchar(255)"),
+        ("country_iso3", "varchar(255)"),
+        ("year", "int(11)"),
+        ("value", "double"),
+        ("reference_date", "date"),
+    ],
+    "measurements": [
+        ("id", "bigint(20)"),
+        ("code", "varchar(255)"),
+        ("label", "text"),
+        ("small", "smallint(6)"),
+        ("flag", "tinyint(1)"),
+        ("amount", "decimal(18,3)"),
+        ("ratio", "double"),
+        ("day", "date"),
+        ("at", "datetime(6)"),
+        ("doc", "json"),
+        ("n", "int(11)"),
+    ],
+}
+MYSQL_READ_BACK: list[tuple[Any, ...]] = [
+    (
+        2,
+        "é",
+        None,
+        -32768,
+        0,
+        Decimal("-0.001"),
+        1e-300,
+        date(1970, 1, 1),
+        datetime(1970, 1, 1),
+        "null",
+        2147483647,
+    ),
+    (
+        1,
+        "a",
+        "first",
+        3,
+        1,
+        Decimal("1.500"),
+        -0.0,
+        date(2026, 1, 2),
+        datetime(2026, 1, 2, 3, 4, 5, 6),
+        '{"k": [1, 2]}',
+        None,
+    ),
+]
+MYSQL_CLOCK = "2026-12-06T12:00:00+00:00"
+MYSQL_ACCEPTED_AT = datetime(2026, 12, 6, 12, 0, 0, 123456)
+MYSQL_PLAN_ERRORS: dict[str, dict[str, Any]] = {
+    "duplicate keys": {"rows": (("A", "AAA", 1, 1.0, None), ("A", "AAA", 1, 2.0, None))},
+    "NULL key": {"rows": (("A", None, 1, 1.0, None),)},
+    "key too long": {"rows": (("X" * 1_021, "AAA", 1, 1.0, None),)},
+    "key at the limit": {"rows": (("é" * 510, "AAA", 1, 1.0, None),)},
+    "non-finite value": {"rows": (("A", "AAA", 1, float("inf"), None),)},
+    "unsupported value": {"rows": (("A", "AAA", 1, 1.0, object()),)},
+    "unsupported logical type": {
+        "columns": (
+            ("indicator", "VARCHAR"),
+            ("country_iso3", "VARCHAR"),
+            ("year", "INTEGER"),
+            ("value", "GEOMETRY"),
+            ("reference_date", "DATE"),
+        )
+    },
+    "invalid table name": {"name": "Observations"},
+    "invalid dataset": {"dataset_id": "-x"},
+    "short pin": {"parquet_sha256": "0" * 63},
+    "missing key column": {"keys": ("missing",)},
+}
+
+
+def _plan(modules: Any, source: str, **changes: Any) -> Any:
+    publication = modules.publication
+    arguments = {**MYSQL_SOURCES[source], **changes}
+    return publication.PublicationPlan.build(publication.SourceTable(**arguments))
+
+
+def _ledger(
+    plan: Any, table: str, accepted_at: Any = MYSQL_ACCEPTED_AT, content: str | None = None
+) -> tuple[Any, ...]:
+    """A ledger row, as the server returns it, for ``plan`` published as ``table``."""
+    source = plan.source
+    return (
+        source.dataset_id,
+        source.parquet_sha256,
+        source.catalog_sha256,
+        plan.content_sha256 if content is None else content,
+        table,
+        len(source.rows),
+        accepted_at,
+    )
+
+
+def _refused_ddl(modules: Any, changes: dict[str, Any]) -> Any:
+    return _plan(modules, "observations", **changes).ddl("t")
+
+
+def _plan_report(plan: Any) -> dict[str, Any]:
+    return {
+        "describe": plan.describe(),
+        "table_name": [_outcome(partial(plan.table_name, attempt)) for attempt in range(-1, 12)],
+        "expected_families": plan.expected_families(),
+        "column_names": plan.source.column_names,
+    }
+
+
+def mysql_plans(modules: Any, root: Path) -> dict[str, Any]:
+    """Each plan: names, DDL, families, content hash; refused sources; the module constants."""
+    publication = modules.publication
+    cases: dict[str, Any] = {name: _plan_report(_plan(modules, name)) for name in MYSQL_SOURCES}
+    cases["refused sources"] = {
+        name: _outcome(partial(_refused_ddl, modules, changes))
+        for name, changes in MYSQL_PLAN_ERRORS.items()
+    }
+    cases["module"] = {
+        "LEDGER": publication.LEDGER,
+        "MAX_ATTEMPTS": publication.MAX_ATTEMPTS,
+        "LEDGER_DDL": publication.LEDGER_DDL,
+        "__all__": list(publication.__all__),
+    }
+    return cases
+
+
+_TRANSACTION_CALLS = ("connect", "begin", "cursor", "fetchall", "cursor.close", "commit", "ping")
+
+
+def _statements(log: list[str]) -> list[str]:
+    """``log`` without the calls every transaction makes (the client cases show those)."""
+    return [
+        line
+        for line in log
+        if line.split("(", 1)[0].split(".", 1)[-1] not in _TRANSACTION_CALLS
+        or line.startswith(("returned ", "raised "))
+    ]
+
+
+def _publish_log(
+    modules: Any,
+    source: str,
+    writer: list[list[tuple[Any, ...]]],
+    reader: list[list[tuple[Any, ...]]],
+    *,
+    short_by: int = 0,
+    batch_size: int = 2,
+) -> list[str]:
+    """Publish ``source`` with scripted results for the writer and the reader connection."""
+    log = _Log()
+    publication = modules.publication
+    sink = publication.MySQLSink(
+        _mysql_client(modules, log, _FakeMySQL(log, "writer", writer, short_by))
+    )
+    verifier = publication.MySQLVerifier(
+        _mysql_client(modules, log, _FakeMySQL(log, "reader", reader), read_only=True)
+    )
+    plan = _plan(modules, source)
+    log.step(
+        lambda: publication.publish(
+            plan, sink, verifier, batch_size=batch_size, clock=lambda: MYSQL_CLOCK
+        ).describe()
+    )
+    return _statements(log.log)
+
+
+def _accepted_log(modules: Any, results: list[list[tuple[Any, ...]]], *, reader: bool) -> list[str]:
+    """``accepted`` on the sink (writer) or the verifier (reader) for the observations pins."""
+    log = _Log()
+    publication = modules.publication
+    connection = _FakeMySQL(log, "reader" if reader else "writer", results)
+    client = _mysql_client(modules, log, connection, read_only=reader)
+    adapter = publication.MySQLVerifier(client) if reader else publication.MySQLSink(client)
+    log.step(partial(adapter.accepted, "example-dataset.observations", MYSQL_PARQUET))
+    return _statements(log.log)
+
+
+def _never() -> Any:
+    raise AssertionError("no connection is opened")
+
+
+def mysql_publish(modules: Any, root: Path) -> dict[str, Any]:
+    """The statements and parameters of every publish outcome, and the receipt it returns."""
+    publication = modules.publication
+    client = modules.client
+    observations = _plan(modules, "observations")
+    measurements = _plan(modules, "measurements")
+    first, second = observations.table_name(), observations.table_name(2)
+    accepted = _ledger(observations, first)
+    rows: list[tuple[Any, ...]] = list(reversed(MYSQL_SOURCES["observations"]["rows"]))
+    columns = MYSQL_SERVER_COLUMNS["observations"]
+    present: list[tuple[Any, ...]] = [(1,)]
+    absent: list[tuple[Any, ...]] = [(0,)]
+    fresh = [[], absent, absent, [], []]
+    return {
+        "published": _publish_log(
+            modules, "observations", fresh, [columns, rows, present, [accepted]]
+        ),
+        "published, every type": _publish_log(
+            modules,
+            "measurements",
+            [[], absent, absent, [], []],
+            [
+                MYSQL_SERVER_COLUMNS["measurements"],
+                MYSQL_READ_BACK,
+                present,
+                [_ledger(measurements, measurements.table_name())],
+            ],
+            batch_size=1_000,
+        ),
+        "reused": _publish_log(modules, "observations", [[], present, [accepted]], [columns, rows]),
+        "ledger records other content": _publish_log(
+            modules,
+            "observations",
+            [[], present, [_ledger(observations, first, content="e" * 64)]],
+            [],
+        ),
+        "recovered": _publish_log(
+            modules,
+            "observations",
+            [[], absent, present, []],
+            [columns, rows, columns, rows, present, [accepted]],
+        ),
+        "orphan, then published under a new name": _publish_log(
+            modules,
+            "observations",
+            [[], absent, present, absent, [], []],
+            [columns, rows[:1], columns, rows, present, [_ledger(observations, second)]],
+        ),
+        "every attempt holds an incomplete table": _publish_log(
+            modules,
+            "observations",
+            [[], absent, *[present] * 9],
+            [[("x", "int(11)")]] * 9,
+        ),
+        "schema differs after loading": _publish_log(
+            modules,
+            "observations",
+            [[], absent, absent, [], []],
+            [[*columns[:2], ("year", "text"), *columns[3:]]],
+        ),
+        "row count differs after loading": _publish_log(
+            modules, "observations", [[], absent, absent, [], []], [columns, rows[1:]]
+        ),
+        "content differs after loading": _publish_log(
+            modules,
+            "observations",
+            [[], absent, absent, [], []],
+            [columns, [(*rows[0][:3], 0.0, rows[0][4]), *rows[1:]]],
+        ),
+        "acceptance not visible to the reader": _publish_log(
+            modules, "observations", [[], absent, absent, [], []], [columns, rows, absent]
+        ),
+        "reader sees another table accepted": _publish_log(
+            modules,
+            "observations",
+            [[], absent, absent, [], []],
+            [columns, rows, present, [_ledger(observations, second)]],
+        ),
+        "short batch": _publish_log(
+            modules, "observations", [[], absent, absent, []], [], short_by=1
+        ),
+        "accepted, as a datetime": _accepted_log(modules, [present, [accepted]], reader=False),
+        "accepted, as text": _accepted_log(
+            modules,
+            [present, [_ledger(observations, first, accepted_at="2026-12-06 12:00:00")]],
+            reader=True,
+        ),
+        "accepted, no ledger": _accepted_log(modules, [absent], reader=False),
+        "accepted, no entry": _accepted_log(modules, [present, []], reader=True),
+        "client kinds": [
+            _outcome(lambda: publication.MySQLSink(client.MySQLClient(_never, read_only=True))),
+            _outcome(lambda: publication.MySQLVerifier(client.MySQLClient(_never))),
+            _outcome(lambda: publication.MySQLSink(client.MySQLClient(_never))),
+            _outcome(lambda: publication.MySQLVerifier(client.MySQLClient(_never, read_only=True))),
+        ],
+    }
+
+
+# Parquet: rows read in contract column order from files written with pyarrow.
+
+
+def parquet_rows(modules: Any, root: Path) -> dict[str, Any]:
+    """``read_parquet_rows`` on small files: every value type, and every refusal."""
+    pa: Any = importlib.import_module("pyarrow")
+    pq: Any = importlib.import_module("pyarrow.parquet")
+    read = modules.parquet.read_parquet_rows
+
+    def written(name: str, columns: dict[str, Any]) -> Path:
+        path = root / f"{name}.parquet"
+        pq.write_table(pa.table(columns), path)
+        return path
+
+    every = {
+        "text": pa.array(["a", "é", None], type=pa.string()),
+        "large_text": pa.array(["x", "", "y"], type=pa.large_string()),
+        "int8": pa.array([-128, 0, 127], type=pa.int8()),
+        "int32": pa.array([2020, None, -1], type=pa.int32()),
+        "int64": pa.array([2**62, 0, -(2**63)], type=pa.int64()),
+        "uint64": pa.array([2**64 - 1, 0, 1], type=pa.uint64()),
+        "float32": pa.array([1.5, 0.1, None], type=pa.float32()),
+        "float64": pa.array([0.1, -0.0, 1e300], type=pa.float64()),
+        "flag": pa.array([True, False, None], type=pa.bool_()),
+        "day": pa.array([date(2020, 1, 1), date(1970, 1, 1), None], type=pa.date32()),
+        "at": pa.array(
+            [datetime(2026, 1, 2, 3, 4, 5, 6), None, datetime(1970, 1, 1)], type=pa.timestamp("us")
+        ),
+        "amount": pa.array([Decimal("1.500"), Decimal("-0.001"), None], type=pa.decimal128(18, 3)),
+        "blob": pa.array([b"\x00\x01", b"", None], type=pa.binary()),
+        "doc": pa.array(['{"k": [1, 2]}', "null", None], type=pa.string()),
+    }
+    path = written("every-type", every)
+    contract = [(name, "VARCHAR") for name in every]
+    swapped = [contract[1], contract[0], *contract[2:]]
+    empty = written("empty", {"a": pa.array([], type=pa.int64()), "b": pa.array([], pa.string())})
+    cases: dict[str, Any] = {
+        "every type": [_outcome(partial(read, path, contract, 3))],
+        "contract as a tuple of tuples": [_outcome(partial(read, path, tuple(contract), 3))],
+        "row count differs": [
+            _outcome(partial(read, path, contract, 2)),
+            _outcome(partial(read, path, contract, 4)),
+        ],
+        "columns differ": [
+            _outcome(partial(read, path, swapped, 3)),
+            _outcome(partial(read, path, contract[:-1], 3)),
+            _outcome(partial(read, path, [*contract, ("extra", "VARCHAR")], 3)),
+            _outcome(partial(read, path, [("Text", "VARCHAR"), *contract[1:]], 3)),
+            _outcome(partial(read, path, [], 3)),
+        ],
+        "columns are checked before the row count": [_outcome(partial(read, path, swapped, 9))],
+        "empty": [
+            _outcome(partial(read, empty, [("a", "BIGINT"), ("b", "VARCHAR")], 0)),
+            _outcome(partial(read, empty, [("a", "BIGINT"), ("b", "VARCHAR")], 1)),
+        ],
+    }
+    for name, values, kind in (
+        ("nan", [1.0, float("nan")], pa.float64()),
+        ("inf", [float("inf")], pa.float64()),
+        ("-inf", [None, float("-inf")], pa.float64()),
+        ("float32 nan", [float("nan")], pa.float32()),
+    ):
+        bad = written(name, {"k": pa.array(range(len(values))), "v": pa.array(values, type=kind)})
+        cases[f"non-finite: {name}"] = [
+            _outcome(partial(read, bad, [("k", "BIGINT"), ("v", "DOUBLE")], len(values))),
+            _outcome(partial(read, bad, [("k", "BIGINT"), ("v", "DOUBLE")], len(values) + 1)),
+        ]
+    for name, provided in (("pyarrow loaded on first use", pq), ("pyarrow missing", None)):
+        log = _Log()
+        with _patched(modules.parquet, log.importer(provided)):
+            log.step(partial(read, empty, [("a", "BIGINT"), ("b", "VARCHAR")], 0))
+        cases[name] = log.log
+    return cases
+
+
+MYSQL_SCENARIOS: dict[str, Callable[[Any, Path], dict[str, Any]]] = {
+    "types": mysql_types,
+    "helpers": mysql_helpers,
+    "connect": mysql_connect,
+    "client": mysql_client_calls,
+    "plans": mysql_plans,
+    "publish": mysql_publish,
+    "parquet": parquet_rows,
+}
+
+
+# Frozen from the lab: MYSQL_SCENARIOS at SOURCE_COMMIT, with the statements below by name.
+MYSQL_LEDGER_DDL = (
+    "CREATE TABLE IF NOT EXISTS `dpl_publications` (\n"
+    "  `dataset_id` VARCHAR(128) NOT NULL,\n"
+    "  `parquet_sha256` CHAR(64) NOT NULL,\n"
+    "  `catalog_sha256` CHAR(64) NOT NULL,\n"
+    "  `content_sha256` CHAR(64) NOT NULL,\n"
+    "  `table_name` VARCHAR(64) NOT NULL,\n"
+    "  `row_count` BIGINT NOT NULL,\n"
+    "  `accepted_at` DATETIME(6) NOT NULL,\n"
+    "  PRIMARY KEY (`dataset_id`, `parquet_sha256`),\n"
+    "  UNIQUE KEY `uk_table_name` (`table_name`)\n"
+    ")"
+)
+MYSQL_LEDGER_SELECT = (
+    "SELECT `dataset_id`, `parquet_sha256`, `catalog_sha256`, `content_sha256`, "
+    "`table_name`, `row_count`, `accepted_at` FROM `dpl_publications` WHERE `dataset_id` = "
+    "%s AND `parquet_sha256` = %s"
+)
+MYSQL_LEDGER_INSERT = (
+    "INSERT INTO `dpl_publications` (`dataset_id`, `parquet_sha256`, `catalog_sha256`, "
+    "`content_sha256`, `table_name`, `row_count`, `accepted_at`) VALUES (%s, %s, %s, %s, "
+    "%s, %s, %s)"
+)
+MYSQL_TABLE_EXISTS = (
+    "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND "
+    "TABLE_NAME = %s"
+)
+MYSQL_COLUMNS = (
+    "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = "
+    "DATABASE() AND TABLE_NAME = %s ORDER BY ORDINAL_POSITION"
+)
+MYSQL_TABLES = (
+    "SELECT TABLE_NAME, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH FROM "
+    "information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE "
+    "TABLE'"
+)
+MYSQL_OBSERVATIONS_DDL = (
+    "CREATE TABLE `observations__0123456789ab` (\n"
+    "  `indicator` VARCHAR(255) NOT NULL,\n"
+    "  `country_iso3` VARCHAR(255) NOT NULL,\n"
+    "  `year` INT NOT NULL,\n"
+    "  `value` DOUBLE,\n"
+    "  `reference_date` DATE,\n"
+    "  PRIMARY KEY (`indicator`, `country_iso3`, `year`)\n"
+    ")"
+)
+MYSQL_OBSERVATIONS_INSERT = (
+    "INSERT INTO `observations__0123456789ab` (`indicator`, `country_iso3`, `year`, "
+    "`value`, `reference_date`) VALUES (%s, %s, %s, %s, %s)"
+)
+MYSQL_OBSERVATIONS_SELECT = (
+    "SELECT `indicator`, `country_iso3`, `year`, `value`, `reference_date` FROM "
+    "`observations__0123456789ab`"
+)
+
+MYSQL_FROZEN: dict[str, dict[str, Any]] = {
+    "types": {
+        "mysql_type": {
+            "VARCHAR": "returned 'TEXT'",
+            "varchar": "returned 'TEXT'",
+            " Varchar ": "returned 'TEXT'",
+            "SMALLINT": "returned 'SMALLINT'",
+            "INTEGER": "returned 'INT'",
+            "integer": "returned 'INT'",
+            "BIGINT": "returned 'BIGINT'",
+            "DOUBLE": "returned 'DOUBLE'",
+            "DATE": "returned 'DATE'",
+            "BOOLEAN": "returned 'BOOLEAN'",
+            "TIMESTAMP": "returned 'DATETIME(6)'",
+            "JSON": "returned 'JSON'",
+            "DECIMAL(18, 3)": "returned 'DECIMAL(18,3)'",
+            "decimal(18,3)": "returned 'DECIMAL(18,3)'",
+            "DECIMAL(18,  3)": "returned 'DECIMAL(18,3)'",
+            "DECIMAL(65,30)": "returned 'DECIMAL(65,30)'",
+            "DECIMAL(65,0)": "returned 'DECIMAL(65,0)'",
+            "DECIMAL(1,1)": "returned 'DECIMAL(1,1)'",
+            "DECIMAL(01,0)": "returned 'DECIMAL(01,0)'",
+            "DECIMAL(66,2)": (
+                "raised ValueError: No MySQL mapping for logical type 'DECIMAL(66,2)'."
+            ),
+            "DECIMAL(0,0)": "raised ValueError: No MySQL mapping for logical type 'DECIMAL(0,0)'.",
+            "DECIMAL(10,11)": (
+                "raised ValueError: No MySQL mapping for logical type 'DECIMAL(10,11)'."
+            ),
+            "DECIMAL(100,2)": (
+                "raised ValueError: No MySQL mapping for logical type 'DECIMAL(100,2)'."
+            ),
+            "DECIMAL(5)": "raised ValueError: No MySQL mapping for logical type 'DECIMAL(5)'.",
+            "DECIMAL": "raised ValueError: No MySQL mapping for logical type 'DECIMAL'.",
+            "INT": "raised ValueError: No MySQL mapping for logical type 'INT'.",
+            "FLOAT": "raised ValueError: No MySQL mapping for logical type 'FLOAT'.",
+            "TEXT": "raised ValueError: No MySQL mapping for logical type 'TEXT'.",
+            "DATETIME": "raised ValueError: No MySQL mapping for logical type 'DATETIME'.",
+            "GEOMETRY": "raised ValueError: No MySQL mapping for logical type 'GEOMETRY'.",
+            "VECTOR(8)": "raised ValueError: No MySQL mapping for logical type 'VECTOR(8)'.",
+            "": "raised ValueError: No MySQL mapping for logical type ''.",
+        },
+        "mysql_type, key column": {
+            "VARCHAR": "returned 'VARCHAR(255)'",
+            "varchar": "returned 'VARCHAR(255)'",
+            " Varchar ": "returned 'VARCHAR(255)'",
+            "SMALLINT": "returned 'SMALLINT'",
+            "INTEGER": "returned 'INT'",
+            "integer": "returned 'INT'",
+            "BIGINT": "returned 'BIGINT'",
+            "DOUBLE": "returned 'DOUBLE'",
+            "DATE": "returned 'DATE'",
+            "BOOLEAN": "returned 'BOOLEAN'",
+            "TIMESTAMP": "returned 'DATETIME(6)'",
+            "JSON": "returned 'JSON'",
+            "DECIMAL(18, 3)": "returned 'DECIMAL(18,3)'",
+            "decimal(18,3)": "returned 'DECIMAL(18,3)'",
+            "DECIMAL(18,  3)": "returned 'DECIMAL(18,3)'",
+            "DECIMAL(65,30)": "returned 'DECIMAL(65,30)'",
+            "DECIMAL(65,0)": "returned 'DECIMAL(65,0)'",
+            "DECIMAL(1,1)": "returned 'DECIMAL(1,1)'",
+            "DECIMAL(01,0)": "returned 'DECIMAL(01,0)'",
+            "DECIMAL(66,2)": (
+                "raised ValueError: No MySQL mapping for logical type 'DECIMAL(66,2)'."
+            ),
+            "DECIMAL(0,0)": "raised ValueError: No MySQL mapping for logical type 'DECIMAL(0,0)'.",
+            "DECIMAL(10,11)": (
+                "raised ValueError: No MySQL mapping for logical type 'DECIMAL(10,11)'."
+            ),
+            "DECIMAL(100,2)": (
+                "raised ValueError: No MySQL mapping for logical type 'DECIMAL(100,2)'."
+            ),
+            "DECIMAL(5)": "raised ValueError: No MySQL mapping for logical type 'DECIMAL(5)'.",
+            "DECIMAL": "raised ValueError: No MySQL mapping for logical type 'DECIMAL'.",
+            "INT": "raised ValueError: No MySQL mapping for logical type 'INT'.",
+            "FLOAT": "raised ValueError: No MySQL mapping for logical type 'FLOAT'.",
+            "TEXT": "raised ValueError: No MySQL mapping for logical type 'TEXT'.",
+            "DATETIME": "raised ValueError: No MySQL mapping for logical type 'DATETIME'.",
+            "GEOMETRY": "raised ValueError: No MySQL mapping for logical type 'GEOMETRY'.",
+            "VECTOR(8)": "raised ValueError: No MySQL mapping for logical type 'VECTOR(8)'.",
+            "": "raised ValueError: No MySQL mapping for logical type ''.",
+        },
+        "family": {
+            "int(11)": "int",
+            "INT": "int",
+            "int unsigned": "int",
+            "tinyint(1)": "bool",
+            "TINYINT(1)": "bool",
+            "tinyint(4)": "int",
+            "tinyint(1) unsigned": "int",
+            "boolean": "bool",
+            "bool": "bool",
+            " BOOLEAN ": "bool",
+            "varchar(255)": "text",
+            "VARCHAR(255)": "text",
+            "char(64)": "text",
+            "text": "text",
+            "tinytext": "text",
+            "mediumtext": "text",
+            "longtext": "text",
+            "smallint(6)": "int",
+            "mediumint(9)": "int",
+            "bigint(20) unsigned": "int",
+            "integer": "int",
+            "double": "float",
+            "double(10,2)": "float",
+            "float": "float",
+            "real": "float",
+            "decimal(18,3)": "decimal",
+            "date": "date",
+            "datetime(6)": "datetime",
+            "timestamp": "datetime",
+            "json": "json",
+            "vector(8)": "vector",
+            "blob": "other",
+            "time": "other",
+            "year(4)": "other",
+            "enum('a','b')": "other",
+            "": "other",
+        },
+        "key_varchar": {"KEY_VARCHAR": 255},
+    },
+    "helpers": {
+        "quote_identifier": {
+            "observations__0123456789ab": "returned '`observations__0123456789ab`'",
+            "observations__0123456789ab_r9": "returned '`observations__0123456789ab_r9`'",
+            "a": "returned '`a`'",
+            "_x": "returned '`_x`'",
+            "A1_b2": "returned '`A1_b2`'",
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx": (
+                "returned '`xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`'"
+            ),
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx": (
+                "raised ValueError: Invalid SQL identifier."
+            ),
+            "": "raised ValueError: Invalid SQL identifier.",
+            "1abc": "raised ValueError: Invalid SQL identifier.",
+            "a`b": "raised ValueError: Invalid SQL identifier.",
+            "a b": "raised ValueError: Invalid SQL identifier.",
+            "a-b": "raised ValueError: Invalid SQL identifier.",
+            "a.b": "raised ValueError: Invalid SQL identifier.",
+            "t; DROP": "raised ValueError: Invalid SQL identifier.",
+            "na\xefve": "raised ValueError: Invalid SQL identifier.",
+            "a\n": "raised ValueError: Invalid SQL identifier.",
+        },
+        "is_read_only_statement": {
+            "SELECT 1": True,
+            "select 1": True,
+            "SELECT 1;": True,
+            "SELECT 1 ;  ": True,
+            "SELECT 1;;": False,
+            "  /* note */ select * from t where a = %s;": True,
+            ("/* a */ -- b\n# c\nSELECT 1"): True,
+            ("-- comment\nSHOW TABLES"): True,
+            "SHOW CREATE TABLE t": True,
+            "SHOW TABLES; DROP TABLE t": False,
+            "WITH x AS (SELECT 1) SELECT * FROM x": True,
+            "WITH x AS (SELECT 1) DELETE FROM t": False,
+            "WITH x AS (SELECT 1) SELECT * FROM x FOR UPDATE": False,
+            "EXPLAIN SELECT * FROM t": True,
+            "EXPLAIN": True,
+            "EXPLAIN DELETE FROM t": False,
+            "EXPLAIN FORMAT=JSON SELECT 1": True,
+            "EXPLAIN ANALYZE SELECT * FROM t": True,
+            "explain analyze select 1": True,
+            "EXPLAIN ANALYZE": False,
+            "EXPLAIN ANALYZE DELETE FROM t": False,
+            "EXPLAIN ANALYZE SELECT 1 FOR UPDATE": False,
+            "EXPLAIN ANALYZE EXPLAIN ANALYZE SELECT 1": True,
+            "DESCRIBE t": True,
+            "DESC t": True,
+            "INSERT INTO t VALUES (1)": False,
+            "UPDATE t SET a = 1": False,
+            "REPLACE INTO t VALUES (1)": False,
+            "SELECT 1; DROP TABLE t": False,
+            "SELECT * FROM t FOR UPDATE": False,
+            "SELECT * FROM t FOR SHARE": False,
+            "SELECT * FROM t LOCK IN SHARE MODE": False,
+            "SELECT * INTO OUTFILE '/tmp/x' FROM t": False,
+            "SELECT * INTO DUMPFILE '/tmp/x' FROM t": False,
+            "SELECT 'insert' AS x": False,
+            "SELECT `update` FROM t": False,
+            "SELECT * FROM t WHERE a = ';'": False,
+            "SELECT GET_LOCK('a', 1)": True,
+            "SET SESSION x = 1": False,
+            "CALL p()": False,
+            "LOAD DATA INFILE 'x' INTO TABLE t": False,
+            "HANDLER t OPEN": False,
+            "TABLE t": False,
+            "VALUES ROW(1)": False,
+            "(SELECT 1)": False,
+            ("SELECT\n1"): True,
+            "/* only a comment */": False,
+            "": False,
+            "  ": False,
+        },
+        "sanitise codes": {
+            1040: "MySQLError: query failed: too many connections (MySQL error 1040).",
+            1044: "MySQLError: query failed: access denied to the database (MySQL error 1044).",
+            1045: (
+                "MySQLError: query failed: access denied (check the user name and password) "
+                "(MySQL error 1045)."
+            ),
+            1049: "MySQLError: query failed: unknown database (MySQL error 1049).",
+            1050: "MySQLError: query failed: table already exists (MySQL error 1050).",
+            1054: "MySQLError: query failed: unknown column (MySQL error 1054).",
+            1062: "MySQLError: query failed: duplicate key (MySQL error 1062).",
+            1064: "MySQLError: query failed: SQL syntax error (MySQL error 1064).",
+            1105: (
+                "MySQLError: query failed: the server reported an internal error (MySQL "
+                "error 1105)."
+            ),
+            1142: (
+                "MySQLError: query failed: permission denied for this statement (MySQL error 1142)."
+            ),
+            1143: "MySQLError: query failed: permission denied for a column (MySQL error 1143).",
+            1146: "MySQLError: query failed: table does not exist (MySQL error 1146).",
+            1205: "MySQLError: query failed: lock wait timeout (MySQL error 1205).",
+            1213: (
+                "MySQLError: query failed: deadlock; the transaction was rolled back (MySQL "
+                "error 1213)."
+            ),
+            1227: (
+                "MySQLError: query failed: a privilege the identity lacks is required (MySQL "
+                "error 1227)."
+            ),
+            1290: (
+                "MySQLError: query failed: the server refuses this statement in its current "
+                "mode (MySQL error 1290)."
+            ),
+            1366: "MySQLError: query failed: a value does not fit its column (MySQL error 1366).",
+            1406: (
+                "MySQLError: query failed: a value is too long for its column (MySQL error 1406)."
+            ),
+            1451: "MySQLError: query failed: a foreign key prevents the change (MySQL error 1451).",
+            2003: "MySQLError: query failed: cannot connect to the server (MySQL error 2003).",
+            2005: "MySQLError: query failed: unknown server host (MySQL error 2005).",
+            2006: "MySQLError: query failed: the server connection was lost (MySQL error 2006).",
+            2013: (
+                "MySQLError: query failed: the server connection was lost during a query "
+                "(MySQL error 2013)."
+            ),
+            3024: (
+                "MySQLError: query failed: the statement exceeded max_execution_time (MySQL "
+                "error 3024)."
+            ),
+            8004: "MySQLError: query failed: the transaction is too large (MySQL error 8004).",
+            8022: (
+                "MySQLError: query failed: the transaction commit failed and was rolled back "
+                "(MySQL error 8022)."
+            ),
+            8028: (
+                "MySQLError: query failed: the table schema changed during the transaction "
+                "(MySQL error 8028)."
+            ),
+            9007: (
+                "MySQLError: query failed: a write conflict; retry the transaction (MySQL "
+                "error 9007)."
+            ),
+            0: "MySQLError: query failed: the server rejected the request (MySQL error 0).",
+            1: "MySQLError: query failed: the server rejected the request (MySQL error 1).",
+            -1: "MySQLError: query failed: the server rejected the request (MySQL error -1).",
+            1048: "MySQLError: query failed: the server rejected the request (MySQL error 1048).",
+            2002: "MySQLError: query failed: the server rejected the request (MySQL error 2002).",
+            99999: "MySQLError: query failed: the server rejected the request (MySQL error 99999).",
+        },
+        "sanitise other errors": {
+            "no code": "MySQLError: connect failed: unexpected _DriverError.",
+            "no arguments": "MySQLError: connect failed: unexpected _DriverError.",
+            "code as text": "MySQLError: connect failed: unexpected _DriverError.",
+            "code True": (
+                "MySQLError: connect failed: the server rejected the request (MySQL error True)."
+            ),
+            "ssl error": (
+                "MySQLError: connect failed: TLS negotiation or certificate verification failed."
+            ),
+            "ssl error with a number": (
+                "MySQLError: connect failed: the server rejected the request (MySQL error 1)."
+            ),
+            "certificate": (
+                "MySQLError: connect failed: TLS negotiation or certificate verification failed."
+            ),
+            "timeout": "MySQLError: connect failed: timed out.",
+            "connection reset": "MySQLError: connect failed: a network error occurred.",
+            "connection refused with errno": (
+                "MySQLError: connect failed: the server rejected the request (MySQL error 111)."
+            ),
+            "os error": "MySQLError: connect failed: a network error occurred.",
+            "value error": "MySQLError: connect failed: unexpected ValueError.",
+            "key error": "MySQLError: connect failed: unexpected KeyError.",
+            "runtime error": "MySQLError: connect failed: unexpected RuntimeError.",
+        },
+        "sanitise passes a MySQLError through": [True],
+        "errors": [
+            [
+                "MySQLError",
+                "query failed: a category (MySQL error 1205).",
+                "query",
+                "a category",
+                1205,
+            ],
+            ["connect failed: timed out.", None],
+            [
+                "ReadOnlyViolation",
+                True,
+                True,
+                "read-only statement check failed: the statement could write.",
+                "read-only statement check",
+                "the statement could write",
+                None,
+            ],
+        ],
+        "as_int": [
+            ["0", None, "returned 0"],
+            ["12", None, "returned 12"],
+            ["-3", None, "returned -3"],
+            ["1180591620717411303424", None, "returned 1180591620717411303424"],
+            ["Decimal('12')", None, "returned 12"],
+            ["Decimal('12.000')", None, "returned 12"],
+            ["Decimal('-0')", None, "returned 0"],
+            [
+                "Decimal('1.5')",
+                None,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+            ["'42'", None, "returned 42"],
+            ["'-7'", None, "returned -7"],
+            ["'007'", None, "returned 7"],
+            ["'--7'", None, "raised ValueError: invalid literal for int() with base 10: '--7'"],
+            [
+                "' 7'",
+                None,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+            [
+                "'1.0'",
+                None,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+            [
+                "'x'",
+                None,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+            [
+                "''",
+                None,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+            [
+                "True",
+                None,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+            [
+                "False",
+                None,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+            [
+                "1.0",
+                None,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+            [
+                "1.5",
+                None,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+            [
+                "None",
+                None,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+            ["None", 0, "returned 0"],
+            ["None", 5, "returned 5"],
+            ["7", 5, "returned 7"],
+            [
+                "''",
+                5,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+            [
+                "b'1'",
+                None,
+                (
+                    "raised MySQLError: result failed: the server returned a non-integer "
+                    "where one was expected."
+                ),
+            ],
+        ],
+        "timeouts": [
+            [
+                {},
+                (
+                    "returned Timeouts(connect_seconds=10, read_seconds=120, "
+                    "write_seconds=120, statement_ms=60000, lock_wait_seconds=20)"
+                ),
+                "returned 'SET SESSION max_execution_time = 60000, innodb_lock_wait_timeout = 20'",
+            ],
+            [
+                {"statement_ms": 5000, "lock_wait_seconds": 7},
+                (
+                    "returned Timeouts(connect_seconds=10, read_seconds=120, "
+                    "write_seconds=120, statement_ms=5000, lock_wait_seconds=7)"
+                ),
+                "returned 'SET SESSION max_execution_time = 5000, innodb_lock_wait_timeout = 7'",
+            ],
+            [
+                {
+                    "connect_seconds": 1,
+                    "read_seconds": 2,
+                    "write_seconds": 3,
+                    "statement_ms": 86400000,
+                    "lock_wait_seconds": 1,
+                },
+                (
+                    "returned Timeouts(connect_seconds=1, read_seconds=2, write_seconds=3, "
+                    "statement_ms=86400000, lock_wait_seconds=1)"
+                ),
+                (
+                    "returned 'SET SESSION max_execution_time = 86400000, "
+                    "innodb_lock_wait_timeout = 1'"
+                ),
+            ],
+            [
+                {"connect_seconds": 0},
+                "raised ValueError: Timeouts must be positive integers.",
+                "raised ValueError: Timeouts must be positive integers.",
+            ],
+            [
+                {"read_seconds": -1},
+                "raised ValueError: Timeouts must be positive integers.",
+                "raised ValueError: Timeouts must be positive integers.",
+            ],
+            [
+                {"write_seconds": 86400001},
+                "raised ValueError: Timeouts must be positive integers.",
+                "raised ValueError: Timeouts must be positive integers.",
+            ],
+            [
+                {"statement_ms": True},
+                "raised ValueError: Timeouts must be positive integers.",
+                "raised ValueError: Timeouts must be positive integers.",
+            ],
+            [
+                {"lock_wait_seconds": 1.5},
+                "raised ValueError: Timeouts must be positive integers.",
+                "raised ValueError: Timeouts must be positive integers.",
+            ],
+            [
+                {"connect_seconds": "10"},
+                "raised ValueError: Timeouts must be positive integers.",
+                "raised ValueError: Timeouts must be positive integers.",
+            ],
+        ],
+    },
+    "connect": {
+        "cloud reader": [
+            "import_module('pymysql')",
+            (
+                "connect(host='gateway01.example-region-1.prod.aws.tidbcloud.com', "
+                "port=4000, user='Ab12Cd34Ef56Gh7.dpl_reader', "
+                "password='ReaderSecretValue3', database='example_db', "
+                "ssl=SSLContext(protocol=PROTOCOL_TLS_CLIENT, minimum_version=TLSv1_2, "
+                "maximum_version=MAXIMUM_SUPPORTED, check_hostname=True, "
+                "verify_mode=CERT_REQUIRED), connect_timeout=10, read_timeout=120, "
+                "write_timeout=120, autocommit=False, charset='utf8mb4', init_command='SET "
+                "SESSION max_execution_time = 60000, innodb_lock_wait_timeout = 20', "
+                "program_name='data-platform-lab')"
+            ),
+            "returned <_FakeMySQL>",
+        ],
+        "cloud writer, own timeouts": [
+            "import_module('pymysql')",
+            (
+                "connect(host='gateway01.example-region-1.prod.aws.tidbcloud.com', "
+                "port=4000, user='Ab12Cd34Ef56Gh7.dpl_writer', "
+                "password='WriterSecretValue2', database='example_db', "
+                "ssl=SSLContext(protocol=PROTOCOL_TLS_CLIENT, minimum_version=TLSv1_2, "
+                "maximum_version=MAXIMUM_SUPPORTED, check_hostname=True, "
+                "verify_mode=CERT_REQUIRED), connect_timeout=3, read_timeout=30, "
+                "write_timeout=40, autocommit=False, charset='utf8mb4', init_command='SET "
+                "SESSION max_execution_time = 5000, innodb_lock_wait_timeout = 7', "
+                "program_name='data-platform-lab')"
+            ),
+            "returned <_FakeMySQL>",
+        ],
+        "administrator without a database": [
+            "import_module('pymysql')",
+            (
+                "connect(host='gateway01.example-region-1.prod.aws.tidbcloud.com', "
+                "port=4000, user='Ab12Cd34Ef56Gh7.root', password='AdminSecretValue1', "
+                "database=None, ssl=SSLContext(protocol=PROTOCOL_TLS_CLIENT, "
+                "minimum_version=TLSv1_2, maximum_version=MAXIMUM_SUPPORTED, "
+                "check_hostname=True, verify_mode=CERT_REQUIRED), connect_timeout=10, "
+                "read_timeout=120, write_timeout=120, autocommit=False, charset='utf8mb4', "
+                "init_command='SET SESSION max_execution_time = 60000, "
+                "innodb_lock_wait_timeout = 20', program_name='data-platform-lab')"
+            ),
+            "returned <_FakeMySQL>",
+        ],
+        "other host": [
+            "import_module('pymysql')",
+            (
+                "connect(host='db.example.org', port=3306, user='reader', "
+                "password='ReaderSecretValue3', database='example_db', "
+                "ssl=SSLContext(protocol=PROTOCOL_TLS_CLIENT, minimum_version=TLSv1_2, "
+                "maximum_version=MAXIMUM_SUPPORTED, check_hostname=True, "
+                "verify_mode=CERT_REQUIRED), connect_timeout=10, read_timeout=120, "
+                "write_timeout=120, autocommit=False, charset='utf8mb4', init_command='SET "
+                "SESSION max_execution_time = 60000, innodb_lock_wait_timeout = 20', "
+                "program_name='data-platform-lab')"
+            ),
+            "returned <_FakeMySQL>",
+        ],
+        "loopback without TLS": [
+            "import_module('pymysql')",
+            (
+                "connect(host='127.0.0.1', port=4001, user='reader', "
+                "password='ReaderSecretValue3', database='example_db', ssl=None, "
+                "connect_timeout=10, read_timeout=120, write_timeout=120, autocommit=False, "
+                "charset='utf8mb4', init_command='SET SESSION max_execution_time = 60000, "
+                "innodb_lock_wait_timeout = 20', program_name='data-platform-lab')"
+            ),
+            "returned <_FakeMySQL>",
+        ],
+        "loopback, TLS without host-name verification": [
+            "import_module('pymysql')",
+            (
+                "connect(host='localhost', port=4000, user='w', "
+                "password='WriterSecretValue2', database=None, "
+                "ssl=SSLContext(protocol=PROTOCOL_TLS_CLIENT, minimum_version=TLSv1_2, "
+                "maximum_version=MAXIMUM_SUPPORTED, check_hostname=False, "
+                "verify_mode=CERT_REQUIRED), connect_timeout=10, read_timeout=120, "
+                "write_timeout=120, autocommit=False, charset='utf8mb4', init_command='SET "
+                "SESSION max_execution_time = 60000, innodb_lock_wait_timeout = 20', "
+                "program_name='data-platform-lab')"
+            ),
+            "returned <_FakeMySQL>",
+        ],
+        "fails: access denied": [
+            "import_module('pymysql')",
+            "connect(...)",
+            (
+                "raised MySQLError: connect failed: access denied (check the user name and "
+                "password) (MySQL error 1045)."
+            ),
+        ],
+        "fails: unknown host": [
+            "import_module('pymysql')",
+            "connect(...)",
+            "raised MySQLError: connect failed: unknown server host (MySQL error 2005).",
+        ],
+        "fails: certificate": [
+            "import_module('pymysql')",
+            "connect(...)",
+            (
+                "raised MySQLError: connect failed: TLS negotiation or certificate "
+                "verification failed."
+            ),
+        ],
+        "fails: timeout": [
+            "import_module('pymysql')",
+            "connect(...)",
+            "raised MySQLError: connect failed: timed out.",
+        ],
+        "fails: network": [
+            "import_module('pymysql')",
+            "connect(...)",
+            "raised MySQLError: connect failed: a network error occurred.",
+        ],
+        "fails: driver bug": [
+            "import_module('pymysql')",
+            "connect(...)",
+            "raised MySQLError: connect failed: unexpected TypeError.",
+        ],
+        "PyMySQL missing": [
+            "import_module('pymysql')",
+            (
+                "raised MySQLError: connect failed: PyMySQL is not installed (poetry install "
+                "--extras tidb)."
+            ),
+        ],
+    },
+    "client": {
+        "query": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 1', None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned [(1,)]",
+        ],
+        "query with parameters": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT `a` FROM `t` WHERE `b` = %s AND `c` = %s', ('x', 2))",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned [('v', None), ('w', 1.5)]",
+        ],
+        "execute": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('CREATE TABLE `t` (`a` INT)', None)",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned 0",
+        ],
+        "one transaction": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('INSERT INTO `t` VALUES (%s, %s)', [1, 'a'])",
+            "c1.execute('SELECT `a` FROM `t` WHERE `b` = %s', ('x',))",
+            "c1.fetchall()",
+            "c1.executemany('INSERT INTO `t` (`a`, `b`) VALUES (%s, %s)', [(2, 'b'), (3, None)])",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned [0, [('z',)], 2, 0]",
+        ],
+        "pooled connection reused": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 1', None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned [(1,)]",
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 2', None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned [(2,)]",
+        ],
+        "broken idle connection replaced": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 1', None)",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned 0",
+            "c1.ping(reconnect=False)",
+            "c1.close()",
+            "c2.connect()",
+            "c2.begin()",
+            "c2.cursor()",
+            "c2.execute('SELECT 2', None)",
+            "c2.cursor.close()",
+            "c2.commit()",
+            "returned 0",
+        ],
+        "pool keeps at most pool_size": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 1', None)",
+            "c2.connect()",
+            "c2.begin()",
+            "c2.cursor()",
+            "c2.execute('SELECT 2', None)",
+            "c2.cursor.close()",
+            "c2.commit()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "c1.close()",
+            "returned [0, 0]",
+            "c2.ping(reconnect=False)",
+            "c2.begin()",
+            "c2.cursor()",
+            "c2.execute('SELECT 3', None)",
+            "c2.fetchall()",
+            "c2.cursor.close()",
+            "c2.commit()",
+            "returned []",
+            "c2.close()",
+            "returned None",
+        ],
+        "close then reconnect": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 1', None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned []",
+            "c1.close()",
+            "returned None",
+            "returned None",
+            "c2.connect()",
+            "c2.begin()",
+            "c2.cursor()",
+            "c2.execute('SELECT 2', None)",
+            "c2.fetchall()",
+            "c2.cursor.close()",
+            "c2.commit()",
+            "returned []",
+        ],
+        "statement failure": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('INSERT INTO `t` VALUES (1)', None)",
+            "c1.rollback()",
+            "c1.cursor.close()",
+            (
+                "raised MySQLError: statement failed: permission denied for this statement "
+                "(MySQL error 1142)."
+            ),
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 1', None)",
+            "c1.rollback()",
+            "c1.cursor.close()",
+            (
+                "raised MySQLError: query failed: permission denied for this statement "
+                "(MySQL error 1142)."
+            ),
+        ],
+        "query failure": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 1', None)",
+            "c1.fetchall()",
+            "c1.rollback()",
+            "c1.cursor.close()",
+            "raised MySQLError: query failed: a network error occurred.",
+        ],
+        "begin failure": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.close()",
+            (
+                "raised MySQLError: begin transaction failed: the server connection was lost "
+                "during a query (MySQL error 2013)."
+            ),
+            "c2.connect()",
+            "c2.begin()",
+            "c2.cursor()",
+            "c2.execute('SELECT 2', None)",
+            "c2.fetchall()",
+            "c2.cursor.close()",
+            "c2.commit()",
+            "returned []",
+        ],
+        "cursor failure": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.close()",
+            (
+                "raised MySQLError: begin transaction failed: TLS negotiation or certificate "
+                "verification failed."
+            ),
+        ],
+        "commit failure": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('INSERT INTO `t` VALUES (1)', None)",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "c1.close()",
+            (
+                "raised MySQLError: commit failed: the transaction commit failed and was "
+                "rolled back (MySQL error 8022)."
+            ),
+            "c2.connect()",
+            "c2.begin()",
+            "c2.cursor()",
+            "c2.execute('SELECT 1', None)",
+            "c2.fetchall()",
+            "c2.cursor.close()",
+            "c2.commit()",
+            "returned []",
+        ],
+        "rollback failure": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('INSERT INTO `t` VALUES (1)', None)",
+            "c1.rollback()",
+            "c1.cursor.close()",
+            "c1.close()",
+            "raised MySQLError: rollback failed: the connection was lost.",
+            "c2.connect()",
+            "c2.begin()",
+            "c2.cursor()",
+            "c2.execute('SELECT 1', None)",
+            "c2.fetchall()",
+            "c2.cursor.close()",
+            "c2.commit()",
+            "returned []",
+        ],
+        "cursor close failure": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 1', None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned [(1,)]",
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 2', None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned [(2,)]",
+        ],
+        "connection close failure": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 1', None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned []",
+            "c1.close()",
+            "returned None",
+        ],
+        "the caller's error rolls back": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('INSERT INTO `t` VALUES (%s)', (1,))",
+            "c1.rollback()",
+            "c1.cursor.close()",
+            "raised LookupError: raised by the caller",
+        ],
+        "read-only client": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.rollback()",
+            "c1.cursor.close()",
+            (
+                "raised ReadOnlyViolation: read-only statement check failed: the statement "
+                "could write."
+            ),
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.rollback()",
+            "c1.cursor.close()",
+            (
+                "raised ReadOnlyViolation: read-only statement check failed: the statement "
+                "could write."
+            ),
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.rollback()",
+            "c1.cursor.close()",
+            (
+                "raised ReadOnlyViolation: read-only statement check failed: the statement "
+                "could write."
+            ),
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT 1', None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned [(1,)]",
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SHOW TABLES', None)",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned 0",
+            "returned True",
+        ],
+        "without the statement check": [
+            "returned False",
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('DELETE FROM `t`', None)",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned 0",
+        ],
+        "insert batches": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            (
+                "c1.executemany('INSERT INTO `events` (`id`, `label`) VALUES (%s, %s)', [(0, "
+                "'v0'), (1, 'v1')])"
+            ),
+            "c1.cursor.close()",
+            "c1.commit()",
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            (
+                "c1.executemany('INSERT INTO `events` (`id`, `label`) VALUES (%s, %s)', [(2, "
+                "'v2'), (3, 'v3')])"
+            ),
+            "c1.cursor.close()",
+            "c1.commit()",
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.executemany('INSERT INTO `events` (`id`, `label`) VALUES (%s, %s)', [(4, 'v4')])",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned 5",
+        ],
+        "insert batches, default size": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            (
+                "c1.executemany('INSERT INTO `events` (`id`, `label`) VALUES (%s, %s)', [(0, "
+                "'v0'), (1, 'v1'), (2, 'v2')])"
+            ),
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned 3",
+        ],
+        "insert batches, short count": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            (
+                "c1.executemany('INSERT INTO `events` (`id`, `label`) VALUES (%s, %s)', [(0, "
+                "'v0'), (1, 'v1'), (2, 'v2'), (3, 'v3'), (4, 'v4')])"
+            ),
+            "c1.rollback()",
+            "c1.cursor.close()",
+            "raised MySQLError: batch insert failed: the server reported a different row count.",
+        ],
+        "insert batches, server failure": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            (
+                "c1.executemany('INSERT INTO `events` (`id`, `label`) VALUES (%s, %s)', [(0, "
+                "'v0'), (1, 'v1'), (2, 'v2'), (3, 'v3'), (4, 'v4')])"
+            ),
+            "c1.rollback()",
+            "c1.cursor.close()",
+            "raised MySQLError: batch insert failed: duplicate key (MySQL error 1062).",
+        ],
+        "insert batches, no rows": ["returned 0"],
+        "insert batches, invalid identifier": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.rollback()",
+            "c1.cursor.close()",
+            "raised ValueError: Invalid SQL identifier.",
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.rollback()",
+            "c1.cursor.close()",
+            "raised ValueError: Invalid SQL identifier.",
+        ],
+        "insert batches, invalid sizes": [
+            "raised ValueError: batch_size must be from 1 to 10000.",
+            "raised ValueError: batch_size must be from 1 to 10000.",
+            "raised ValueError: batch_size must be from 1 to 10000.",
+            "raised ValueError: batch_size must be from 1 to 10000.",
+            "raised ValueError: batch_size must be from 1 to 10000.",
+        ],
+        "invalid pool sizes": [
+            "raised ValueError: pool_size must be from 1 to 16.",
+            "returned <MySQLClient>",
+            "returned <MySQLClient>",
+            "raised ValueError: pool_size must be from 1 to 16.",
+            "raised ValueError: pool_size must be from 1 to 16.",
+            "raised ValueError: pool_size must be from 1 to 16.",
+        ],
+        "server version": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            "c1.execute('SELECT VERSION()', None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned '8.0.11-TiDB-v8.5.3-serverless'",
+        ],
+        "tables": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            f"c1.execute({MYSQL_TABLES!r}, None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            (
+                "returned {'t1': {'rows': 10, 'data_bytes': 2048, 'index_bytes': 0}, 't2': "
+                "{'rows': 0, 'data_bytes': 0, 'index_bytes': 0}, \"b't3'\": {'rows': 5, "
+                "'data_bytes': 7, 'index_bytes': 1}}"
+            ),
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            f"c1.execute({MYSQL_TABLES!r}, None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned {}",
+        ],
+        "tables, non-integer size": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            f"c1.execute({MYSQL_TABLES!r}, None)",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            (
+                "raised MySQLError: result failed: the server returned a non-integer where "
+                "one was expected."
+            ),
+        ],
+        "table exists": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            f"c1.execute({MYSQL_TABLE_EXISTS!r}, ('t1',))",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned True",
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            f"c1.execute({MYSQL_TABLE_EXISTS!r}, ('t2',))",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned False",
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            f"c1.execute({MYSQL_TABLE_EXISTS!r}, ('t3',))",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned True",
+            "raised ValueError: Invalid SQL identifier.",
+            "c1.ping(reconnect=False)",
+            "c1.begin()",
+            "c1.cursor()",
+            f"c1.execute({MYSQL_TABLE_EXISTS!r}, ('t4',))",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned False",
+        ],
+        "columns": [
+            "c1.connect()",
+            "c1.begin()",
+            "c1.cursor()",
+            f"c1.execute({MYSQL_COLUMNS!r}, ('t1',))",
+            "c1.fetchall()",
+            "c1.cursor.close()",
+            "c1.commit()",
+            "returned [('id', 'int'), ('Name', 'varchar(255)'), (\"b'raw'\", \"b'blob'\")]",
+            "raised ValueError: Invalid SQL identifier.",
+        ],
+    },
+    "plans": {
+        "observations": {
+            "describe": {
+                "dataset_id": "example-dataset.observations",
+                "catalog_sha256": (
+                    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                ),
+                "parquet_sha256": (
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                ),
+                "content_sha256": (
+                    "dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47a5591637f717dcfd77f3"
+                ),
+                "rows": 3,
+                "table": "observations__0123456789ab",
+                "keys": ["indicator", "country_iso3", "year"],
+                "ddl": (
+                    "CREATE TABLE `observations__0123456789ab` (\n"
+                    "  `indicator` VARCHAR(255) NOT NULL,\n"
+                    "  `country_iso3` VARCHAR(255) NOT NULL,\n"
+                    "  `year` INT NOT NULL,\n"
+                    "  `value` DOUBLE,\n"
+                    "  `reference_date` DATE,\n"
+                    "  PRIMARY KEY (`indicator`, `country_iso3`, `year`)\n"
+                    ")"
+                ),
+            },
+            "table_name": [
+                "raised PublicationError: Attempt number out of range.",
+                "raised PublicationError: Attempt number out of range.",
+                "returned 'observations__0123456789ab'",
+                "returned 'observations__0123456789ab_r2'",
+                "returned 'observations__0123456789ab_r3'",
+                "returned 'observations__0123456789ab_r4'",
+                "returned 'observations__0123456789ab_r5'",
+                "returned 'observations__0123456789ab_r6'",
+                "returned 'observations__0123456789ab_r7'",
+                "returned 'observations__0123456789ab_r8'",
+                "returned 'observations__0123456789ab_r9'",
+                "raised PublicationError: Attempt number out of range.",
+                "raised PublicationError: Attempt number out of range.",
+            ],
+            "expected_families": [
+                ("indicator", "text"),
+                ("country_iso3", "text"),
+                ("year", "int"),
+                ("value", "float"),
+                ("reference_date", "date"),
+            ],
+            "column_names": ("indicator", "country_iso3", "year", "value", "reference_date"),
+        },
+        "measurements": {
+            "describe": {
+                "dataset_id": "example_2.measurements-v1",
+                "catalog_sha256": (
+                    "0000000000000000000000000000000000000000000000000000000000000000"
+                ),
+                "parquet_sha256": (
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                ),
+                "content_sha256": (
+                    "1ee12177ac72fb6cc0ffdab7bdbcd8a2767f14da822abe8edf1b41330fd5aa22"
+                ),
+                "rows": 2,
+                "table": "measurements__ffffffffffff",
+                "keys": ["id", "code"],
+                "ddl": (
+                    "CREATE TABLE `measurements__ffffffffffff` (\n"
+                    "  `id` BIGINT NOT NULL,\n"
+                    "  `code` VARCHAR(255) NOT NULL,\n"
+                    "  `label` TEXT,\n"
+                    "  `small` SMALLINT,\n"
+                    "  `flag` BOOLEAN,\n"
+                    "  `amount` DECIMAL(18,3),\n"
+                    "  `ratio` DOUBLE,\n"
+                    "  `day` DATE,\n"
+                    "  `at` DATETIME(6),\n"
+                    "  `doc` JSON,\n"
+                    "  `n` INT,\n"
+                    "  PRIMARY KEY (`id`, `code`)\n"
+                    ")"
+                ),
+            },
+            "table_name": [
+                "raised PublicationError: Attempt number out of range.",
+                "raised PublicationError: Attempt number out of range.",
+                "returned 'measurements__ffffffffffff'",
+                "returned 'measurements__ffffffffffff_r2'",
+                "returned 'measurements__ffffffffffff_r3'",
+                "returned 'measurements__ffffffffffff_r4'",
+                "returned 'measurements__ffffffffffff_r5'",
+                "returned 'measurements__ffffffffffff_r6'",
+                "returned 'measurements__ffffffffffff_r7'",
+                "returned 'measurements__ffffffffffff_r8'",
+                "returned 'measurements__ffffffffffff_r9'",
+                "raised PublicationError: Attempt number out of range.",
+                "raised PublicationError: Attempt number out of range.",
+            ],
+            "expected_families": [
+                ("id", "int"),
+                ("code", "text"),
+                ("label", "text"),
+                ("small", "int"),
+                ("flag", "bool"),
+                ("amount", "decimal"),
+                ("ratio", "float"),
+                ("day", "date"),
+                ("at", "datetime"),
+                ("doc", "json"),
+                ("n", "int"),
+            ],
+            "column_names": (
+                "id",
+                "code",
+                "label",
+                "small",
+                "flag",
+                "amount",
+                "ratio",
+                "day",
+                "at",
+                "doc",
+                "n",
+            ),
+        },
+        "one column": {
+            "describe": {
+                "dataset_id": "x",
+                "catalog_sha256": (
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                ),
+                "parquet_sha256": (
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                ),
+                "content_sha256": (
+                    "b5ffc7f9483134fb52006a6e2b484969996930be3c635f1cc32872b809ab94c9"
+                ),
+                "rows": 0,
+                "table": "t__bbbbbbbbbbbb",
+                "keys": ["k"],
+                "ddl": (
+                    "CREATE TABLE `t__bbbbbbbbbbbb` (\n  `k` INT NOT NULL,\n  PRIMARY KEY (`k`)\n)"
+                ),
+            },
+            "table_name": [
+                "raised PublicationError: Attempt number out of range.",
+                "raised PublicationError: Attempt number out of range.",
+                "returned 't__bbbbbbbbbbbb'",
+                "returned 't__bbbbbbbbbbbb_r2'",
+                "returned 't__bbbbbbbbbbbb_r3'",
+                "returned 't__bbbbbbbbbbbb_r4'",
+                "returned 't__bbbbbbbbbbbb_r5'",
+                "returned 't__bbbbbbbbbbbb_r6'",
+                "returned 't__bbbbbbbbbbbb_r7'",
+                "returned 't__bbbbbbbbbbbb_r8'",
+                "returned 't__bbbbbbbbbbbb_r9'",
+                "raised PublicationError: Attempt number out of range.",
+                "raised PublicationError: Attempt number out of range.",
+            ],
+            "expected_families": [("k", "int")],
+            "column_names": ("k",),
+        },
+        "longest name": {
+            "describe": {
+                "dataset_id": (
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "aaaaaaaa"
+                ),
+                "catalog_sha256": (
+                    "1111111111111111111111111111111111111111111111111111111111111111"
+                ),
+                "parquet_sha256": (
+                    "2222222222222222222222222222222222222222222222222222222222222222"
+                ),
+                "content_sha256": (
+                    "aa0bc3739dee53b2b9a6744ffc03b1746b01ad3ca9e81948d8fe9d6e5cbd7133"
+                ),
+                "rows": 1,
+                "table": "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn__222222222222",
+                "keys": ["k"],
+                "ddl": (
+                    "CREATE TABLE "
+                    "`nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn__222222222222` (\n"
+                    "  `k` VARCHAR(255) NOT NULL,\n"
+                    "  `v` DECIMAL(65,30),\n"
+                    "  PRIMARY KEY (`k`)\n"
+                    ")"
+                ),
+            },
+            "table_name": [
+                "raised PublicationError: Attempt number out of range.",
+                "raised PublicationError: Attempt number out of range.",
+                "returned 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn__222222222222'",
+                "returned 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn__222222222222_r2'",
+                "returned 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn__222222222222_r3'",
+                "returned 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn__222222222222_r4'",
+                "returned 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn__222222222222_r5'",
+                "returned 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn__222222222222_r6'",
+                "returned 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn__222222222222_r7'",
+                "returned 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn__222222222222_r8'",
+                "returned 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn__222222222222_r9'",
+                "raised PublicationError: Attempt number out of range.",
+                "raised PublicationError: Attempt number out of range.",
+            ],
+            "expected_families": [("k", "text"), ("v", "decimal")],
+            "column_names": ("k", "v"),
+        },
+        "refused sources": {
+            "duplicate keys": "raised PublicationError: The source has duplicate keys.",
+            "NULL key": "raised PublicationError: A key column holds NULL.",
+            "key too long": "raised PublicationError: A key value is too long for its index.",
+            "key at the limit": (
+                "returned 'CREATE TABLE `t` (\\n  `indicator` VARCHAR(255) NOT "
+                "NULL,\\n  `country_iso3` VARCHAR(255) NOT NULL,\\n  `year` INT "
+                "NOT NULL,\\n  `value` DOUBLE,\\n  `reference_date` DATE,\\n  "
+                "PRIMARY KEY (`indicator`, `country_iso3`, `year`)\\n)'"
+            ),
+            "non-finite value": "raised PublicationError: A non-finite number cannot be published.",
+            "unsupported value": "raised PublicationError: Unsupported value type object.",
+            "unsupported logical type": (
+                "raised ValueError: No MySQL mapping for logical type 'GEOMETRY'."
+            ),
+            "invalid table name": (
+                "raised PublicationError: Invalid dataset identifier or table name."
+            ),
+            "invalid dataset": "raised PublicationError: Invalid dataset identifier or table name.",
+            "short pin": (
+                "raised PublicationError: Catalogue and Parquet pins must be SHA-256 digests."
+            ),
+            "missing key column": (
+                "raised PublicationError: Keys must be a non-empty subset of distinct columns."
+            ),
+        },
+        "module": {
+            "LEDGER": "dpl_publications",
+            "MAX_ATTEMPTS": 9,
+            "LEDGER_DDL": (
+                "CREATE TABLE IF NOT EXISTS `dpl_publications` (\n"
+                "  `dataset_id` VARCHAR(128) NOT NULL,\n"
+                "  `parquet_sha256` CHAR(64) NOT NULL,\n"
+                "  `catalog_sha256` CHAR(64) NOT NULL,\n"
+                "  `content_sha256` CHAR(64) NOT NULL,\n"
+                "  `table_name` VARCHAR(64) NOT NULL,\n"
+                "  `row_count` BIGINT NOT NULL,\n"
+                "  `accepted_at` DATETIME(6) NOT NULL,\n"
+                "  PRIMARY KEY (`dataset_id`, `parquet_sha256`),\n"
+                "  UNIQUE KEY `uk_table_name` (`table_name`)\n"
+                ")"
+            ),
+            "__all__": [
+                "LEDGER",
+                "LedgerEntry",
+                "MySQLSink",
+                "MySQLVerifier",
+                "PublicationError",
+                "PublicationPlan",
+                "Receipt",
+                "SourceTable",
+                "canonical_sha256",
+                "publish",
+                "read_parquet_rows",
+                "verify",
+            ],
+        },
+    },
+    "publish": {
+        "published": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab',))",
+            f"writer.execute({MYSQL_OBSERVATIONS_DDL!r}, None)",
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.A', 'AAA', 2020, "
+                "228000000000.0, datetime.date(2020, 12, 31)), ('IND.A', 'AAA', 2021, 0.1, "
+                "datetime.date(2021, 12, 31))))"
+            ),
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.B', 'BBB', 2020, "
+                "None, datetime.date(2020, 12, 31)),))"
+            ),
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_OBSERVATIONS_SELECT!r}, None)",
+            (
+                f"writer.execute({MYSQL_LEDGER_INSERT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', "
+                "'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', "
+                "'dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47a5591637f717dcfd77f3', "
+                "'observations__0123456789ab', 3, datetime.datetime(2026, 12, 6, 12, 0)))"
+            ),
+            f"reader.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            (
+                f"reader.execute({MYSQL_LEDGER_SELECT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'))"
+            ),
+            (
+                "returned {'status': 'published', 'dataset_id': "
+                "'example-dataset.observations', 'catalog_sha256': "
+                "'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', "
+                "'parquet_sha256': "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', "
+                "'content_sha256': "
+                "'dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47a5591637f717dcfd77f3', "
+                "'table': 'observations__0123456789ab', 'rows': 3, 'rows_written': 3, "
+                "'gates': {'schema': 'passed', 'row-count': 'passed', 'content-sha256': "
+                "'passed', 'ledger': 'passed'}, 'orphans': [], 'started_at': "
+                "'2026-12-06T12:00:00+00:00', 'finished_at': '2026-12-06T12:00:00+00:00'}"
+            ),
+        ],
+        "published, every type": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('measurements__ffffffffffff',))",
+            (
+                "writer.execute('CREATE TABLE `measurements__ffffffffffff` (\\n  `id` BIGINT "
+                "NOT NULL,\\n  `code` VARCHAR(255) NOT NULL,\\n  `label` TEXT,\\n  `small` "
+                "SMALLINT,\\n  `flag` BOOLEAN,\\n  `amount` DECIMAL(18,3),\\n  `ratio` "
+                "DOUBLE,\\n  `day` DATE,\\n  `at` DATETIME(6),\\n  `doc` JSON,\\n  `n` "
+                "INT,\\n  PRIMARY KEY (`id`, `code`)\\n)', None)"
+            ),
+            (
+                "writer.executemany('INSERT INTO `measurements__ffffffffffff` (`id`, `code`, "
+                "`label`, `small`, `flag`, `amount`, `ratio`, `day`, `at`, `doc`, `n`) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)', ((1, 'a', 'first', 3, "
+                "True, Decimal('1.500'), -0.0, datetime.date(2026, 1, 2), "
+                "datetime.datetime(2026, 1, 2, 3, 4, 5, 6), '{\"k\": [1, 2]}', None), (2, "
+                "'\xe9', None, -32768, False, Decimal('-0.001'), 1e-300, datetime.date(1970, "
+                "1, 1), datetime.datetime(1970, 1, 1, 0, 0), 'null', 2147483647)))"
+            ),
+            f"reader.execute({MYSQL_COLUMNS!r}, ('measurements__ffffffffffff',))",
+            (
+                "reader.execute('SELECT `id`, `code`, `label`, `small`, `flag`, `amount`, "
+                "`ratio`, `day`, `at`, `doc`, `n` FROM `measurements__ffffffffffff`', None)"
+            ),
+            (
+                f"writer.execute({MYSQL_LEDGER_INSERT!r}, ('example_2.measurements-v1', "
+                "'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', "
+                "'0000000000000000000000000000000000000000000000000000000000000000', "
+                "'1ee12177ac72fb6cc0ffdab7bdbcd8a2767f14da822abe8edf1b41330fd5aa22', "
+                "'measurements__ffffffffffff', 2, datetime.datetime(2026, 12, 6, 12, 0)))"
+            ),
+            f"reader.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            (
+                f"reader.execute({MYSQL_LEDGER_SELECT!r}, ('example_2.measurements-v1', "
+                "'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'))"
+            ),
+            (
+                "returned {'status': 'published', 'dataset_id': 'example_2.measurements-v1', "
+                "'catalog_sha256': "
+                "'0000000000000000000000000000000000000000000000000000000000000000', "
+                "'parquet_sha256': "
+                "'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff', "
+                "'content_sha256': "
+                "'1ee12177ac72fb6cc0ffdab7bdbcd8a2767f14da822abe8edf1b41330fd5aa22', "
+                "'table': 'measurements__ffffffffffff', 'rows': 2, 'rows_written': 2, "
+                "'gates': {'schema': 'passed', 'row-count': 'passed', 'content-sha256': "
+                "'passed', 'ledger': 'passed'}, 'orphans': [], 'started_at': "
+                "'2026-12-06T12:00:00+00:00', 'finished_at': '2026-12-06T12:00:00+00:00'}"
+            ),
+        ],
+        "reused": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            (
+                f"writer.execute({MYSQL_LEDGER_SELECT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'))"
+            ),
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_OBSERVATIONS_SELECT!r}, None)",
+            (
+                "returned {'status': 'reused', 'dataset_id': 'example-dataset.observations', "
+                "'catalog_sha256': "
+                "'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', "
+                "'parquet_sha256': "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', "
+                "'content_sha256': "
+                "'dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47a5591637f717dcfd77f3', "
+                "'table': 'observations__0123456789ab', 'rows': 3, 'rows_written': 0, "
+                "'gates': {'schema': 'passed', 'row-count': 'passed', 'content-sha256': "
+                "'passed'}, 'orphans': [], 'started_at': '2026-12-06T12:00:00+00:00', "
+                "'finished_at': '2026-12-06T12:00:00+00:00'}"
+            ),
+        ],
+        "ledger records other content": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            (
+                f"writer.execute({MYSQL_LEDGER_SELECT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'))"
+            ),
+            "raised PublicationError: The ledger records different content for this Parquet pin.",
+        ],
+        "recovered": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_OBSERVATIONS_SELECT!r}, None)",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_OBSERVATIONS_SELECT!r}, None)",
+            (
+                f"writer.execute({MYSQL_LEDGER_INSERT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', "
+                "'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', "
+                "'dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47a5591637f717dcfd77f3', "
+                "'observations__0123456789ab', 3, datetime.datetime(2026, 12, 6, 12, 0)))"
+            ),
+            f"reader.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            (
+                f"reader.execute({MYSQL_LEDGER_SELECT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'))"
+            ),
+            (
+                "returned {'status': 'recovered', 'dataset_id': "
+                "'example-dataset.observations', 'catalog_sha256': "
+                "'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', "
+                "'parquet_sha256': "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', "
+                "'content_sha256': "
+                "'dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47a5591637f717dcfd77f3', "
+                "'table': 'observations__0123456789ab', 'rows': 3, 'rows_written': 0, "
+                "'gates': {'schema': 'passed', 'row-count': 'passed', 'content-sha256': "
+                "'passed', 'ledger': 'passed'}, 'orphans': [], 'started_at': "
+                "'2026-12-06T12:00:00+00:00', 'finished_at': '2026-12-06T12:00:00+00:00'}"
+            ),
+        ],
+        "orphan, then published under a new name": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_OBSERVATIONS_SELECT!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab_r2',))",
+            (
+                "writer.execute('CREATE TABLE `observations__0123456789ab_r2` (\\n  "
+                "`indicator` VARCHAR(255) NOT NULL,\\n  `country_iso3` VARCHAR(255) NOT "
+                "NULL,\\n  `year` INT NOT NULL,\\n  `value` DOUBLE,\\n  `reference_date` "
+                "DATE,\\n  PRIMARY KEY (`indicator`, `country_iso3`, `year`)\\n)', None)"
+            ),
+            (
+                "writer.executemany('INSERT INTO `observations__0123456789ab_r2` "
+                "(`indicator`, `country_iso3`, `year`, `value`, `reference_date`) VALUES "
+                "(%s, %s, %s, %s, %s)', (('IND.A', 'AAA', 2020, 228000000000.0, "
+                "datetime.date(2020, 12, 31)), ('IND.A', 'AAA', 2021, 0.1, "
+                "datetime.date(2021, 12, 31))))"
+            ),
+            (
+                "writer.executemany('INSERT INTO `observations__0123456789ab_r2` "
+                "(`indicator`, `country_iso3`, `year`, `value`, `reference_date`) VALUES "
+                "(%s, %s, %s, %s, %s)', (('IND.B', 'BBB', 2020, None, datetime.date(2020, "
+                "12, 31)),))"
+            ),
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab_r2',))",
+            (
+                "reader.execute('SELECT `indicator`, `country_iso3`, `year`, `value`, "
+                "`reference_date` FROM `observations__0123456789ab_r2`', None)"
+            ),
+            (
+                f"writer.execute({MYSQL_LEDGER_INSERT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', "
+                "'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', "
+                "'dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47a5591637f717dcfd77f3', "
+                "'observations__0123456789ab_r2', 3, datetime.datetime(2026, 12, 6, 12, 0)))"
+            ),
+            f"reader.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            (
+                f"reader.execute({MYSQL_LEDGER_SELECT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'))"
+            ),
+            (
+                "returned {'status': 'published', 'dataset_id': "
+                "'example-dataset.observations', 'catalog_sha256': "
+                "'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', "
+                "'parquet_sha256': "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', "
+                "'content_sha256': "
+                "'dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47a5591637f717dcfd77f3', "
+                "'table': 'observations__0123456789ab_r2', 'rows': 3, 'rows_written': 3, "
+                "'gates': {'schema': 'passed', 'row-count': 'passed', 'content-sha256': "
+                "'passed', 'ledger': 'passed'}, 'orphans': ['observations__0123456789ab'], "
+                "'started_at': '2026-12-06T12:00:00+00:00', 'finished_at': "
+                "'2026-12-06T12:00:00+00:00'}"
+            ),
+        ],
+        "every attempt holds an incomplete table": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab_r2',))",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab_r2',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab_r3',))",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab_r3',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab_r4',))",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab_r4',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab_r5',))",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab_r5',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab_r6',))",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab_r6',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab_r7',))",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab_r7',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab_r8',))",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab_r8',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab_r9',))",
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab_r9',))",
+            (
+                "raised PublicationError: Every attempt name holds an incomplete table; an "
+                "administrator must remove the orphans (tidb cleanup) before publishing "
+                "again."
+            ),
+        ],
+        "schema differs after loading": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab',))",
+            f"writer.execute({MYSQL_OBSERVATIONS_DDL!r}, None)",
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.A', 'AAA', 2020, "
+                "228000000000.0, datetime.date(2020, 12, 31)), ('IND.A', 'AAA', 2021, 0.1, "
+                "datetime.date(2021, 12, 31))))"
+            ),
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.B', 'BBB', 2020, "
+                "None, datetime.date(2020, 12, 31)),))"
+            ),
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab',))",
+            (
+                "raised PublicationError: Schema of observations__0123456789ab differs from "
+                "the contract. The table observations__0123456789ab was not accepted and is "
+                "an orphan."
+            ),
+        ],
+        "row count differs after loading": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab',))",
+            f"writer.execute({MYSQL_OBSERVATIONS_DDL!r}, None)",
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.A', 'AAA', 2020, "
+                "228000000000.0, datetime.date(2020, 12, 31)), ('IND.A', 'AAA', 2021, 0.1, "
+                "datetime.date(2021, 12, 31))))"
+            ),
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.B', 'BBB', 2020, "
+                "None, datetime.date(2020, 12, 31)),))"
+            ),
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_OBSERVATIONS_SELECT!r}, None)",
+            (
+                "raised PublicationError: Row count of observations__0123456789ab differs "
+                "from the source. The table observations__0123456789ab was not accepted and "
+                "is an orphan."
+            ),
+        ],
+        "content differs after loading": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab',))",
+            f"writer.execute({MYSQL_OBSERVATIONS_DDL!r}, None)",
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.A', 'AAA', 2020, "
+                "228000000000.0, datetime.date(2020, 12, 31)), ('IND.A', 'AAA', 2021, 0.1, "
+                "datetime.date(2021, 12, 31))))"
+            ),
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.B', 'BBB', 2020, "
+                "None, datetime.date(2020, 12, 31)),))"
+            ),
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_OBSERVATIONS_SELECT!r}, None)",
+            (
+                "raised PublicationError: Content of observations__0123456789ab differs from "
+                "the source. The table observations__0123456789ab was not accepted and is an "
+                "orphan."
+            ),
+        ],
+        "acceptance not visible to the reader": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab',))",
+            f"writer.execute({MYSQL_OBSERVATIONS_DDL!r}, None)",
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.A', 'AAA', 2020, "
+                "228000000000.0, datetime.date(2020, 12, 31)), ('IND.A', 'AAA', 2021, 0.1, "
+                "datetime.date(2021, 12, 31))))"
+            ),
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.B', 'BBB', 2020, "
+                "None, datetime.date(2020, 12, 31)),))"
+            ),
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_OBSERVATIONS_SELECT!r}, None)",
+            (
+                f"writer.execute({MYSQL_LEDGER_INSERT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', "
+                "'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', "
+                "'dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47a5591637f717dcfd77f3', "
+                "'observations__0123456789ab', 3, datetime.datetime(2026, 12, 6, 12, 0)))"
+            ),
+            f"reader.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            "raised PublicationError: The reader cannot see the recorded acceptance.",
+        ],
+        "reader sees another table accepted": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab',))",
+            f"writer.execute({MYSQL_OBSERVATIONS_DDL!r}, None)",
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.A', 'AAA', 2020, "
+                "228000000000.0, datetime.date(2020, 12, 31)), ('IND.A', 'AAA', 2021, 0.1, "
+                "datetime.date(2021, 12, 31))))"
+            ),
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.B', 'BBB', 2020, "
+                "None, datetime.date(2020, 12, 31)),))"
+            ),
+            f"reader.execute({MYSQL_COLUMNS!r}, ('observations__0123456789ab',))",
+            f"reader.execute({MYSQL_OBSERVATIONS_SELECT!r}, None)",
+            (
+                f"writer.execute({MYSQL_LEDGER_INSERT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', "
+                "'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', "
+                "'dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47a5591637f717dcfd77f3', "
+                "'observations__0123456789ab', 3, datetime.datetime(2026, 12, 6, 12, 0)))"
+            ),
+            f"reader.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            (
+                f"reader.execute({MYSQL_LEDGER_SELECT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'))"
+            ),
+            "raised PublicationError: The reader cannot see the recorded acceptance.",
+        ],
+        "short batch": [
+            f"writer.execute({MYSQL_LEDGER_DDL!r}, None)",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('observations__0123456789ab',))",
+            f"writer.execute({MYSQL_OBSERVATIONS_DDL!r}, None)",
+            (
+                f"writer.executemany({MYSQL_OBSERVATIONS_INSERT!r}, (('IND.A', 'AAA', 2020, "
+                "228000000000.0, datetime.date(2020, 12, 31)), ('IND.A', 'AAA', 2021, 0.1, "
+                "datetime.date(2021, 12, 31))))"
+            ),
+            "writer.rollback()",
+            "raised MySQLError: batch insert failed: the server reported a different row count.",
+        ],
+        "accepted, as a datetime": [
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            (
+                f"writer.execute({MYSQL_LEDGER_SELECT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'))"
+            ),
+            (
+                "returned LedgerEntry(dataset_id='example-dataset.observations', "
+                "parquet_sha256='0123456789abcdef0123456789abcdef0123456789ab"
+                "cdef0123456789abcdef', "
+                "catalog_sha256='cccccccccccccccccccccccccccccccccccccccccccc"
+                "cccccccccccccccccccc', "
+                "content_sha256='dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47"
+                "a5591637f717dcfd77f3', table='observations__0123456789ab', rows=3, "
+                "accepted_at='2026-12-06T12:00:00.123456')"
+            ),
+        ],
+        "accepted, as text": [
+            f"reader.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            (
+                f"reader.execute({MYSQL_LEDGER_SELECT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'))"
+            ),
+            (
+                "returned LedgerEntry(dataset_id='example-dataset.observations', "
+                "parquet_sha256='0123456789abcdef0123456789abcdef0123456789ab"
+                "cdef0123456789abcdef', "
+                "catalog_sha256='cccccccccccccccccccccccccccccccccccccccccccc"
+                "cccccccccccccccccccc', "
+                "content_sha256='dc0ab6ed6ddb3e5d6b4902182e958dcbd0c44a72cc47"
+                "a5591637f717dcfd77f3', table='observations__0123456789ab', rows=3, "
+                "accepted_at='2026-12-06 12:00:00')"
+            ),
+        ],
+        "accepted, no ledger": [
+            f"writer.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            "returned None",
+        ],
+        "accepted, no entry": [
+            f"reader.execute({MYSQL_TABLE_EXISTS!r}, ('dpl_publications',))",
+            (
+                f"reader.execute({MYSQL_LEDGER_SELECT!r}, ('example-dataset.observations', "
+                "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'))"
+            ),
+            "returned None",
+        ],
+        "client kinds": [
+            "raised PublicationError: The sink needs a writer client.",
+            "raised PublicationError: The verifier needs a read-only client.",
+            "returned <MySQLSink>",
+            "returned <MySQLVerifier>",
+        ],
+    },
+    "parquet": {
+        "every type": [
+            (
+                "returned (('a', 'x', -128, 2020, 4611686018427387904, 18446744073709551615, "
+                "1.5, 0.1, True, datetime.date(2020, 1, 1), datetime.datetime(2026, 1, 2, 3, "
+                "4, 5, 6), Decimal('1.500'), b'\\x00\\x01', '{\"k\": [1, 2]}'), ('\xe9', '', "
+                "0, None, 0, 0, 0.10000000149011612, -0.0, False, datetime.date(1970, 1, 1), "
+                "None, Decimal('-0.001'), b'', 'null'), (None, 'y', 127, -1, "
+                "-9223372036854775808, 1, None, 1e+300, None, None, datetime.datetime(1970, "
+                "1, 1, 0, 0), None, None, None))"
+            )
+        ],
+        "contract as a tuple of tuples": [
+            (
+                "returned (('a', 'x', -128, 2020, 4611686018427387904, 18446744073709551615, "
+                "1.5, 0.1, True, datetime.date(2020, 1, 1), datetime.datetime(2026, 1, 2, 3, "
+                "4, 5, 6), Decimal('1.500'), b'\\x00\\x01', '{\"k\": [1, 2]}'), ('\xe9', '', "
+                "0, None, 0, 0, 0.10000000149011612, -0.0, False, datetime.date(1970, 1, 1), "
+                "None, Decimal('-0.001'), b'', 'null'), (None, 'y', 127, -1, "
+                "-9223372036854775808, 1, None, 1e+300, None, None, datetime.datetime(1970, "
+                "1, 1, 0, 0), None, None, None))"
+            )
+        ],
+        "row count differs": [
+            "raised PublicationError: Parquet row count differs from the catalogue.",
+            "raised PublicationError: Parquet row count differs from the catalogue.",
+        ],
+        "columns differ": [
+            "raised PublicationError: Parquet columns differ from the table contract.",
+            "raised PublicationError: Parquet columns differ from the table contract.",
+            "raised PublicationError: Parquet columns differ from the table contract.",
+            "raised PublicationError: Parquet columns differ from the table contract.",
+            "raised PublicationError: Parquet columns differ from the table contract.",
+        ],
+        "columns are checked before the row count": [
+            "raised PublicationError: Parquet columns differ from the table contract."
+        ],
+        "empty": [
+            "returned ()",
+            "raised PublicationError: Parquet row count differs from the catalogue.",
+        ],
+        "non-finite: nan": [
+            "raised PublicationError: A non-finite number cannot be published.",
+            "raised PublicationError: Parquet row count differs from the catalogue.",
+        ],
+        "non-finite: inf": [
+            "raised PublicationError: A non-finite number cannot be published.",
+            "raised PublicationError: Parquet row count differs from the catalogue.",
+        ],
+        "non-finite: -inf": [
+            "raised PublicationError: A non-finite number cannot be published.",
+            "raised PublicationError: Parquet row count differs from the catalogue.",
+        ],
+        "non-finite: float32 nan": [
+            "raised PublicationError: A non-finite number cannot be published.",
+            "raised PublicationError: Parquet row count differs from the catalogue.",
+        ],
+        "pyarrow loaded on first use": ["import_module('pyarrow.parquet')", "returned ()"],
+        "pyarrow missing": [
+            "import_module('pyarrow.parquet')",
+            "raised ModuleNotFoundError: No module named 'pyarrow.parquet'",
+        ],
+    },
+}
+
+MYSQL_MODULES = SimpleNamespace(
+    client=mysql_client,
+    types=mysql_column_types,
+    publication=mysql_publication,
+    parquet=parquet,
+    tidb=tidb,
+)
+"""This package's modules, in the roles the scenarios give the lab's."""
+MYSQL_CASES = [(scenario, case) for scenario, cases in MYSQL_FROZEN.items() for case in cases]
+
+
+@pytest.fixture(scope="module")
+def mysql_reports(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict[str, Any]]:
+    """Every scenario run once on this package's modules."""
+    root = tmp_path_factory.mktemp("mysql")
+    return {name: run(MYSQL_MODULES, root) for name, run in MYSQL_SCENARIOS.items()}
+
+
+@pytest.mark.parametrize(("scenario", "case"), MYSQL_CASES)
+def test_mysql_and_parquet_calls_and_outcomes_are_frozen(
+    mysql_reports: dict[str, dict[str, Any]], scenario: str, case: str
+) -> None:
+    assert mysql_reports[scenario][case] == MYSQL_FROZEN[scenario][case]
+
+
+def test_every_mysql_and_parquet_case_is_frozen(mysql_reports: dict[str, dict[str, Any]]) -> None:
+    assert {name: set(cases) for name, cases in mysql_reports.items()} == {
+        name: set(cases) for name, cases in MYSQL_FROZEN.items()
+    }
+
+
+def test_mysql_ledger_and_table_statements_are_frozen() -> None:
+    """The ledger DDL, and the example table's DDL and name, byte for byte."""
+    assert mysql_publication.LEDGER == "dpl_publications"
+    assert mysql_publication.LEDGER_DDL == MYSQL_LEDGER_DDL
+    plan = _plan(MYSQL_MODULES, "observations")
+    assert plan.table_name() == "observations__0123456789ab"
+    assert plan.ddl(plan.table_name()) == MYSQL_OBSERVATIONS_DDL
 
 
 def test_the_values_were_frozen_from_the_provenance_commit() -> None:
