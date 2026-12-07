@@ -1,0 +1,161 @@
+"""Connectors import the standard library, core, DataExcept and their drivers, nothing else.
+
+Every module under ``src/data_platform_connectors`` is parsed, not imported, so an import inside
+a function, under ``TYPE_CHECKING``, behind ``try`` or through ``importlib`` is checked as well.
+Each driver or SDK is allowed only in the modules of its optional extra, and every other
+third-party package is refused, as is any package added later without changing this test. The
+higher platform packages (lakehouse, access, pipelines), the lab and the private deployment
+repository are therefore refused, and so are relative imports: the lab's compatibility shims
+require every import here to be absolute.
+"""
+
+from __future__ import annotations
+
+import ast
+import sys
+from pathlib import Path
+
+import pytest
+
+PACKAGE = "data_platform_connectors"
+SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src" / PACKAGE
+ALLOWED = frozenset({PACKAGE, "data_platform_core", "dataexcept"})
+"""Top-level packages every module may import, besides the standard library."""
+OPTIONAL_IMPORTS = {
+    "boto3": frozenset({f"{PACKAGE}.object_storage.s3"}),
+    "botocore": frozenset({f"{PACKAGE}.object_storage.s3"}),
+}
+"""Third-party top-level packages allowed only in the named modules (optional extras)."""
+REFUSED = (
+    "data_platform_lab",
+    "data_platform_lakehouse",
+    "data_platform_access",
+    "data_platform_pipelines",
+    "data_platform",
+)
+"""Packages that must never be imported: the lab, the higher layers, the deployment repo."""
+
+
+def _module_name(path: Path) -> str:
+    parts = path.relative_to(SOURCE_ROOT.parent).with_suffix("").parts
+    return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+
+
+def _imported_names(tree: ast.AST) -> list[tuple[int, str]]:
+    """Return ``(line, module name)`` for every import, including dynamic and relative ones."""
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found.extend((node.lineno, alias.name) for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                found.append((node.lineno, "." * node.level + (node.module or "")))
+            elif node.module is not None:
+                found.append((node.lineno, node.module))
+        elif isinstance(node, ast.Call) and node.args:
+            function = node.func
+            name = (
+                function.attr
+                if isinstance(function, ast.Attribute)
+                else function.id
+                if isinstance(function, ast.Name)
+                else None
+            )
+            target = node.args[0]
+            if name in {"import_module", "__import__"}:
+                if isinstance(target, ast.Constant) and isinstance(target.value, str):
+                    found.append((node.lineno, target.value))
+                else:
+                    found.append((node.lineno, "<dynamic import>"))
+    return found
+
+
+def violations(source: str, module: str) -> list[str]:
+    """Describe every import in ``source`` (the text of ``module``) that connectors may not make."""
+    problems: list[str] = []
+    for line, name in _imported_names(ast.parse(source)):
+        if name.startswith("."):
+            problems.append(f"{module}:{line} uses a relative import ({name})")
+            continue
+        top = name.split(".", 1)[0]
+        if top in ALLOWED or top in sys.stdlib_module_names:
+            continue
+        if module in OPTIONAL_IMPORTS.get(top, frozenset()):
+            continue
+        problems.append(f"{module}:{line} imports {name}")
+    return problems
+
+
+def _sources() -> list[Path]:
+    return sorted(SOURCE_ROOT.rglob("*.py"))
+
+
+def test_the_scan_sees_the_whole_package() -> None:
+    modules = {_module_name(path) for path in _sources()}
+    assert {
+        PACKAGE,
+        f"{PACKAGE}.object_storage",
+        f"{PACKAGE}.object_storage.local",
+        f"{PACKAGE}.object_storage.r2",
+        f"{PACKAGE}.object_storage.roles",
+        f"{PACKAGE}.object_storage.s3",
+        f"{PACKAGE}.object_storage.selection",
+    } <= modules
+
+
+def test_the_scan_sees_the_dynamic_boto3_import() -> None:
+    source = (SOURCE_ROOT / "object_storage" / "s3.py").read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    assert {"boto3", "botocore.config", "dataexcept"} <= names
+
+
+@pytest.mark.parametrize("path", _sources(), ids=_module_name)
+def test_module_imports_only_what_its_layer_allows(path: Path) -> None:
+    source = path.read_text(encoding="utf-8")
+    assert violations(source, _module_name(path)) == []
+
+
+@pytest.mark.parametrize("package", REFUSED)
+def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
+    for source in (
+        f"import {package}\n",
+        f"from {package}.config import settings\n",
+        f"import importlib\nimportlib.import_module('{package}.storage')\n",
+    ):
+        assert violations(source, f"{PACKAGE}.object_storage.s3")
+
+
+@pytest.mark.parametrize(
+    ("source", "module"),
+    [
+        ("import boto3\n", f"{PACKAGE}.object_storage.local"),
+        ("from botocore.config import Config\n", f"{PACKAGE}.object_storage.roles"),
+        ("import importlib\nimportlib.import_module('boto3')\n", f"{PACKAGE}.object_storage"),
+        ("from pymongo import MongoClient\n", f"{PACKAGE}.object_storage.s3"),
+        ("from google.cloud import storage\n", f"{PACKAGE}.object_storage.s3"),
+        ("def f():\n    import psycopg\n", f"{PACKAGE}.object_storage.selection"),
+        ("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import pyarrow\n", PACKAGE),
+        ("__import__(name)\n", PACKAGE),
+        ("from . import local\n", f"{PACKAGE}.object_storage"),
+        ("from .local import normalize_key\n", f"{PACKAGE}.object_storage.s3"),
+    ],
+)
+def test_the_check_refuses_drivers_outside_their_extra_and_relative_imports(
+    source: str, module: str
+) -> None:
+    assert violations(source, module)
+
+
+def test_the_check_allows_the_standard_library_core_dataexcept_and_the_declared_extra() -> None:
+    source = (
+        "from __future__ import annotations\n"
+        "import json, os.path\n"
+        "from collections.abc import Mapping\n"
+        "from data_platform_core.config.errors import ConfigurationError\n"
+        "from data_platform_connectors.object_storage.local import normalize_key\n"
+        "from dataexcept import StorageError\n"
+        "from importlib import import_module\n"
+        "boto3 = import_module('boto3')\n"
+        "config = import_module('botocore.config')\n"
+    )
+    assert violations(source, f"{PACKAGE}.object_storage.s3") == []
