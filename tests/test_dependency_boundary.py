@@ -30,6 +30,9 @@ OPTIONAL_IMPORTS = {
     "pymysql": frozenset({f"{PACKAGE}.relational.mysql.client"}),
     "pymongo": frozenset({f"{PACKAGE}.document.mongodb.store"}),
     "duckdb": frozenset({f"{PACKAGE}.analytical.engine"}),
+    "google": frozenset(
+        {f"{PACKAGE}.google.{name}" for name in ("auth", "bigquery", "storage", "pubsub")}
+    ),
 }
 """Third-party top-level packages allowed only in the named modules (optional extras)."""
 REFUSED = (
@@ -47,12 +50,22 @@ NO_EXTRA = (
     f"{PACKAGE}.document.publication",
     f"{PACKAGE}.analytical.motherduck.settings",
     f"{PACKAGE}.google.settings",
+    f"{PACKAGE}.google.errors",
     f"{PACKAGE}.relational.mysql.types",
     f"{PACKAGE}.vector",
     f"{PACKAGE}.providers.registry",
     f"{PACKAGE}.providers.documented",
 )
 """Settings, helper and provider modules that need no extra: the standard library and core only."""
+GOOGLE_IMPORTS = {
+    f"{PACKAGE}.google.auth": frozenset({"google.auth", "google.auth.transport.requests"}),
+    f"{PACKAGE}.google.bigquery": frozenset({"google.cloud.bigquery"}),
+    f"{PACKAGE}.google.storage": frozenset({"google.cloud.storage"}),
+    f"{PACKAGE}.google.pubsub": frozenset({"google.cloud.pubsub_v1"}),
+    f"{PACKAGE}.google.errors": frozenset(),
+    f"{PACKAGE}.google.project": frozenset(),
+}
+"""The Google packages each Google module imports, by full name: its own extra's library only."""
 
 
 def _module_name(path: Path) -> str:
@@ -133,6 +146,11 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.analytical.motherduck.account",
         f"{PACKAGE}.analytical.motherduck.publication",
         f"{PACKAGE}.google",
+        f"{PACKAGE}.google.auth",
+        f"{PACKAGE}.google.bigquery",
+        f"{PACKAGE}.google.project",
+        f"{PACKAGE}.google.pubsub",
+        f"{PACKAGE}.google.storage",
         f"{PACKAGE}.streaming",
         f"{PACKAGE}.streaming.kafka",
         f"{PACKAGE}.providers",
@@ -283,6 +301,15 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
         ("import importlib\nimportlib.import_module('pymongo')\n", f"{PACKAGE}.document"),
         ("import requests\n", f"{PACKAGE}.document.mongodb.atlas"),
         ("import bson\n", f"{PACKAGE}.document.mongodb.store"),
+        ("import google.cloud.bigquery\n", f"{PACKAGE}.google.errors"),
+        ("from google.auth import default\n", f"{PACKAGE}.google.project"),
+        ("from google.cloud import pubsub_v1\n", f"{PACKAGE}.google"),
+        ("import grpc\n", f"{PACKAGE}.google.pubsub"),
+        ("import pyarrow\n", f"{PACKAGE}.google.bigquery"),
+        (
+            "import importlib\nimportlib.import_module('google.cloud.storage')\n",
+            f"{PACKAGE}.object_storage.s3",
+        ),
     ],
 )
 def test_the_check_refuses_drivers_outside_their_extra_and_relative_imports(
@@ -314,6 +341,10 @@ def test_the_check_allows_the_standard_library_core_dataexcept_and_the_declared_
         ("pyarrow.parquet", f"{PACKAGE}.parquet"),
         ("pymysql", f"{PACKAGE}.relational.mysql.client"),
         ("pymongo", f"{PACKAGE}.document.mongodb.store"),
+        ("google.auth", f"{PACKAGE}.google.auth"),
+        ("google.cloud.bigquery", f"{PACKAGE}.google.bigquery"),
+        ("google.cloud.storage", f"{PACKAGE}.google.storage"),
+        ("google.cloud.pubsub_v1", f"{PACKAGE}.google.pubsub"),
     ],
 )
 def test_the_check_allows_each_driver_in_its_own_module(driver: str, module: str) -> None:
@@ -372,3 +403,27 @@ def test_the_check_allows_duckdb_and_pyarrow_in_their_own_modules() -> None:
     )
     assert violations(engine, f"{PACKAGE}.analytical.engine") == []
     assert violations(publication, f"{PACKAGE}.analytical.motherduck.publication") == []
+
+
+def _google_imports(source: str) -> set[str]:
+    """The Google packages ``source`` imports, by full name."""
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    return {name for name in names if name.split(".", 1)[0] == "google"}
+
+
+@pytest.mark.parametrize("module", sorted(GOOGLE_IMPORTS))
+def test_each_google_module_imports_only_its_own_client_library(module: str) -> None:
+    """``google`` is one top-level package for every extra, so it is checked by full name."""
+    path = SOURCE_ROOT.joinpath(*module.split(".")[1:]).with_suffix(".py")
+    assert _google_imports(path.read_text(encoding="utf-8")) == GOOGLE_IMPORTS[module]
+
+
+def test_only_the_google_modules_with_a_client_library_may_import_google() -> None:
+    allowed = {module for module, names in GOOGLE_IMPORTS.items() if names}
+    assert allowed == OPTIONAL_IMPORTS["google"]
+
+
+def test_the_google_check_sees_another_service_s_library() -> None:
+    source = "from importlib import import_module\nclient = import_module('google.cloud.storage')\n"
+    assert _google_imports(source) == {"google.cloud.storage"}
+    assert _google_imports(source) != GOOGLE_IMPORTS[f"{PACKAGE}.google.bigquery"]

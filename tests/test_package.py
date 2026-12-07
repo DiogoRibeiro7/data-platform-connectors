@@ -6,6 +6,7 @@ import ast
 import importlib
 import importlib.metadata
 import pkgutil
+import re
 import subprocess
 import sys
 import textwrap
@@ -34,6 +35,12 @@ from data_platform_connectors.document import publication
 from data_platform_connectors.document.mongodb import atlas as mongodb_atlas
 from data_platform_connectors.document.mongodb import settings as mongodb_settings
 from data_platform_connectors.document.mongodb import store as mongodb_store
+from data_platform_connectors.google import auth as google_auth
+from data_platform_connectors.google import bigquery as google_bigquery
+from data_platform_connectors.google import pubsub as google_pubsub
+from data_platform_connectors.google import settings as google_settings
+from data_platform_connectors.google import storage as google_storage
+from data_platform_connectors.google.errors import GcpError
 from data_platform_connectors.object_storage import local, s3
 from data_platform_connectors.object_storage.selection import S3Storage
 from data_platform_connectors.providers import documented
@@ -64,6 +71,7 @@ DRIVERS = (
     "duckdb",
     "pyarrow",
     "google",
+    "grpc",
 )
 """Drivers and SDKs that connectors use, or are planned to use, only as optional extras."""
 MISSING_CONFLUENT_KAFKA = "confluent-kafka is required for Kafka broker support"
@@ -85,6 +93,13 @@ MISSING_DUCKDB = (
     "(poetry install --extras motherduck, or analytics)."
 )
 """The engine's error without DuckDB is the lab's ``AnalyticalError``, message unchanged."""
+MISSING_GOOGLE = {
+    "bigquery": "google-cloud-bigquery is not installed (poetry install --extras bigquery)",
+    "gcs": "google-cloud-storage is not installed (poetry install --extras gcs)",
+    "pubsub": "google-cloud-pubsub is not installed (poetry install --extras pubsub)",
+    "google-auth": "google-auth is not installed (poetry install --extras gcp)",
+}
+"""The lab's messages: its tests look for ``--extras gcs`` and ``--extras pubsub``."""
 
 
 def _run(script: str) -> subprocess.CompletedProcess[str]:
@@ -149,7 +164,7 @@ def test_the_distribution_offers_the_duckdb_and_motherduck_extras() -> None:
     pyarrow = [item for item in requirements if item.startswith("pyarrow")]
     assert len(pyarrow) == 1 and pyarrow[0].startswith("pyarrow (>=17.0.0) ; ")
     markers = set(pyarrow[0].split(" ; ", 1)[1].split(" or "))
-    assert markers == {'extra == "parquet"', 'extra == "motherduck"'}
+    assert markers == {'extra == "parquet"', 'extra == "motherduck"', 'extra == "bigquery"'}
 
 
 @pytest.mark.parametrize("name", MODULES)
@@ -592,3 +607,96 @@ def test_the_motherduck_extra_provides_the_arrow_types_publication_uses() -> Non
     pyarrow = pytest.importorskip("pyarrow")
     for name in motherduck_publication._TYPES.values():
         assert callable(getattr(pyarrow, name, None)), name
+
+
+def test_the_distribution_offers_the_google_extras() -> None:
+    """The lab's constraints: google-auth in every Google extra, plus one client library each;
+    the bigquery extra adds pyarrow, which ``BigQueryAdapter.arrow`` needs."""
+    requirements = importlib.metadata.requires("data-platform-connectors") or []
+    assert sorted(item for item in requirements if item.startswith("google-")) == [
+        'google-auth (>=2.40,<3.0) ; extra == "bigquery" or extra == "gcs" or extra == "pubsub"',
+        'google-cloud-bigquery (>=3.30,<4.0) ; extra == "bigquery"',
+        'google-cloud-pubsub (>=2.28,<3.0) ; extra == "pubsub"',
+        'google-cloud-storage (>=2.19,<4.0) ; extra == "gcs"',
+    ]
+    pyarrow = [item for item in requirements if item.startswith("pyarrow")]
+    assert len(pyarrow) == 1 and pyarrow[0].startswith("pyarrow (>=17.0.0) ; ")
+    assert 'extra == "bigquery"' in pyarrow[0].split(" ; ", 1)[1].split(" or ")
+
+
+def test_every_module_imports_without_the_google_extras() -> None:
+    """Without google-auth or any client library every module imports, and each factory that
+    needs one names the extra."""
+    result = _run(
+        f"""
+        import importlib, sys
+        sys.modules["google"] = None  # as if no Google extra were installed
+        for name in sys.argv[1:]:
+            importlib.import_module(name)
+        from data_platform_connectors.google import auth, bigquery, pubsub, storage
+        from data_platform_connectors.google.errors import GcpError
+        from data_platform_connectors.google.settings import BigQuerySettings, GcpProject
+
+        project = GcpProject("example-project-1", "123456789012", "adc", False)
+        settings = BigQuerySettings(project, "example_dataset", "US", "sandbox", 10485760)
+        adc = auth.AdcCredentials(None, auth.CredentialKind.USER, None)
+        missing = {MISSING_GOOGLE!r}
+        for build, extra in (
+            (lambda: bigquery.default_client(settings, adc), "bigquery"),
+            (lambda: bigquery.BigQueryAdapter(settings).query("SELECT 1"), "bigquery"),
+            (lambda: storage.default_client(project, adc), "gcs"),
+            (lambda: pubsub.default_clients(adc), "pubsub"),
+            (lambda: auth.load_credentials(project), "google-auth"),
+            (auth.default_request, "google-auth"),
+            (lambda: auth.session_transport(adc), "google-auth"),
+        ):
+            try:
+                build()
+            except GcpError as error:
+                assert missing[extra] in str(error), str(error)
+            else:
+                raise AssertionError(f"built without the {{extra}} extra")
+        """
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_a_missing_google_library_names_its_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The error is fixed text, raised from None: the ImportError is not chained."""
+    for library in (
+        "google.auth",
+        "google.auth.transport.requests",
+        "google.cloud.bigquery",
+        "google.cloud.storage",
+        "google.cloud.pubsub_v1",
+    ):
+        monkeypatch.setitem(sys.modules, library, None)
+    project = google_settings.GcpProject("example-project-1", "123456789012", "adc", False)
+    settings = google_settings.BigQuerySettings(
+        project, "example_dataset", "US", "sandbox", 10_485_760
+    )
+    adc = google_auth.AdcCredentials(None, google_auth.CredentialKind.USER, None)
+    for build, extra in (
+        (partial(google_bigquery.default_client, settings, adc), "bigquery"),
+        (partial(google_storage.default_client, project, adc), "gcs"),
+        (partial(google_pubsub.default_clients, adc), "pubsub"),
+        (partial(google_auth.load_credentials, project), "google-auth"),
+        (google_auth.default_request, "google-auth"),
+        (partial(google_auth.session_transport, adc), "google-auth"),
+    ):
+        with pytest.raises(GcpError, match=re.escape(MISSING_GOOGLE[extra])) as error:
+            build()
+        assert error.value.__cause__ is None and error.value.__suppress_context__
+
+
+def test_the_google_adapters_use_core_s_contracts() -> None:
+    """Cloud Storage is core's BlobStore and Pub/Sub core's EventBroker, with core's classes."""
+    assert vars(google_storage)["StoredObject"] is core_store.StoredObject
+    assert vars(google_pubsub)["BrokerMessage"] is core_broker.BrokerMessage
+    client = SimpleNamespace(bucket=lambda name: SimpleNamespace(blob=None))
+    store = google_storage.GcsBlobStore(client, "example-bucket")
+    assert isinstance(store, core_store.BlobStore)
+    with pytest.raises(core_store.StorageKeyError):
+        store.exists("../a.txt")
+    broker = google_pubsub.PubSubEventBroker("example-project-1", None, None)
+    assert isinstance(broker, core_broker.EventBroker)
