@@ -95,6 +95,11 @@ plan's Arrow table, and `AnalyticalEngine` loads DuckDB only when a session firs
 requests through the transport it is given, which `google.auth.session_transport` builds with
 google-auth. The Google adapters load their client library only when they first build a client.
 
+The TiDB modules (`relational.tidb.vector`, `.identities`, `.capabilities` and `.quota`) need no
+extra of their own and import no driver: they work through the `MySQLClient` they are given, so
+only connecting needs the `mysql` extra. Building SQL, generating a password or describing a
+report needs none.
+
 ## Modules
 
 | Module | Contents |
@@ -109,6 +114,10 @@ google-auth. The Google adapters load their client library only when they first 
 | `data_platform_connectors.relational.mysql.client` | `MySQLClient`, a small pooled client for MySQL-protocol databases (TiDB, MySQL): explicit transactions, parameters only, value-free `MySQLError`s with an error number and a fixed category, a read-only statement check, bounded batch inserts and introspection; `pymysql_connector` builds the PyMySQL connector from TiDB settings (verified TLS, timeouts, session limits) and needs the `mysql` extra |
 | `data_platform_connectors.relational.mysql.types` | the platform's logical column types as MySQL/TiDB column types (a bounded `VARCHAR` for key columns), and server column types reduced to families |
 | `data_platform_connectors.relational.mysql.publication` | idempotent publication of one verified table: content-addressed, never-replaced tables `<name>__<parquet sha256[:12]>` (then `_r2` to `_r9`), the `dpl_publications` acceptance ledger, schema, row-count and content-hash gates read back by a separate identity, and `MySQLSink` and `MySQLVerifier` over writer and read-only clients; re-exports core's `SourceTable`, `PublicationError` and `canonical_sha256`, and `read_parquet_rows` |
+| `data_platform_connectors.relational.tidb.vector` | TiDB vector SQL: `VECTOR` literals (`vector_literal`, `parse_vector`), float32 rounding as TiDB stores it, the `VECTOR(<dimensions>)` column type, and the distance, k-nearest-neighbour and HNSW vector-index statements (`VEC_COSINE_DISTANCE`, `VEC_L2_DISTANCE`); re-exports the provider-neutral helpers of `data_platform_connectors.vector` unchanged |
+| `data_platform_connectors.relational.tidb.identities` | `provision`: the writer and reader identities, `<prefix>.dpl_writer` and `<prefix>.dpl_reader`, created by the administrator with locally generated passwords (`secrets`) that are written to the settings file before the user exists and never printed, and privileges on one database only (writer `SELECT, INSERT, CREATE, ALTER, INDEX`, reader `SELECT`); value-free outcomes and refusals, `generate_password` and `granted_privileges` |
+| `data_platform_connectors.relational.tidb.capabilities` | capability probes over a reader and a writer client (relational SQL, a write the server refuses the reader, JSON, vector functions, storage, search and index, transactions, full-text search and TiFlash) on permanent `dpl_probe_*` tables, `discover`, and `CapabilityReport`, which keeps each capability's documented evidence apart from what the probes observed; `describe()` looks `tidb-starter` up in the provider registry ([below](#tidb-capability-reports-need-a-registered-provider)) |
+| `data_platform_connectors.relational.tidb.quota` | `measure`: the free-tier figures SQL can see (row-storage and columnar-storage estimates, visible connections), each a core `Measurement` with its basis, and request units reported as unknown |
 | `data_platform_connectors.relational.postgresql.neon` | `neon_connection_urls`: the PostgreSQL URLs (`DATABASE_URL_UNPOOLED`, `DATABASE_URL`) from an explicit Neon-generated dotenv file, with errors that never echo a value |
 | `data_platform_connectors.relational.postgresql.run_metadata` | `PostgresRunStore`, core's `RunStore` in PostgreSQL: upserts run snapshots (warnings, errors and extra as JSONB), reads one run or the most recent, and claims a run with a session advisory lock; `connect` needs the `postgresql` extra |
 | `data_platform_connectors.document.mongodb.settings` | MongoDB settings: the connection string built at runtime from canonical parts (or a literal or legacy URI that must agree with them), `client_options()` for `pymongo.MongoClient`, and the Atlas Administration API service account |
@@ -337,6 +346,32 @@ Three Google messages keep the lab's wording: a missing google-auth names the la
 `docs/google-cloud.md`, the lab's owner documentation. The lab's other Google modules (Firestore,
 publication, capability probes, quota report, runtime and command line) stay in the lab for now.
 
+The TiDB vector, identity, capability and quota modules are the lab's as well, with only their
+imports changed. Their vector literals and statements and the float32 packing, the identity user
+names, grants, settings-file keys, password length and alphabet and refusals, every statement,
+parameter, outcome and report of the capability probes against a recording client, and the
+quota queries and `Measurement`s are byte-for-byte the lab's:
+[`tests/test_lab_compatibility_tidb.py`](tests/test_lab_compatibility_tidb.py) freezes them in the
+same way, from the same commit. A generated password is never frozen, only its length and
+character classes. The refusal for an existing user whose password is not stored still says
+"rerun with --rotate <role>", an option of the lab's `tidb identities` command, kept unchanged for
+the same reason as the messages above.
+
+### TiDB capability reports need a registered provider
+
+`CapabilityReport.describe()` reads the documented evidence of `tidb-starter` through
+`providers.registry.provider`, as the lab's report read the lab's registry; the probes,
+`discover` and `CapabilityReport.observed` need no registry. In the lab `tidb-starter` is always
+registered. Here, with no provider registered under that ID, `describe()` raises the registry's
+`KeyError`, the lab's lookup error, which lists the registered IDs (none here):
+
+```text
+KeyError: "Unknown provider 'tidb-starter'; known: ."
+```
+
+A deployment registers its own `tidb-starter` provider before asking for a report, or
+`providers.documented.TIDB_STARTER`, whose evidence is all `documented`.
+
 ## Development
 
 ```sh
@@ -377,6 +412,12 @@ and google-cloud-bigquery, and against recording Cloud Storage and Pub/Sub clien
 a Google API. With the extras installed, the real client libraries are checked offline with
 anonymous credentials. In CI, the wheel with each Google extra builds that extra's client
 offline and refuses the others, naming their extras; with `bigquery`, pyarrow is installed too.
+
+The TiDB modules are tested the same way: identity provisioning against a fake administrator and
+a temporary settings file, the probes and quota figures against recording stand-ins, and
+capability reports and quota assessments with `tidb-starter` registered through
+`install_providers`, as a deployment registers it. The byte-equality tests record a generated
+password only as its length and character classes.
 
 ## Licence
 
