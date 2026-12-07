@@ -19,7 +19,7 @@ from data_platform_connectors.document.publication import (
 )
 
 CATALOG = "a" * 64
-PARQUET = "0c70515b85fc1d1535afeeae452cc4f67bf649c73b93c942c63453b085e7d1a4"
+PARQUET = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 COLUMNS = (
     ("country_iso3", "VARCHAR"),
     ("year", "SMALLINT"),
@@ -156,7 +156,7 @@ def test_read_back_documents_must_match_the_contract() -> None:
 
 def test_plan_names_and_duplicate_keys() -> None:
     plan = DocumentPlan.build(_source())
-    assert plan.collection == "country_economy_year__0c70515b85fc"
+    assert plan.collection == "country_economy_year__abcdef012345"
     assert plan.ledger_id == f"gdp-resilience.country_economy_year@{PARQUET}"
     assert plan.describe()["documents"] == 3
     with pytest.raises(PublicationError, match="duplicate keys"):
