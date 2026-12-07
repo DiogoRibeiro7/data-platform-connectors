@@ -182,7 +182,8 @@ def is_read_only_statement(sql: str) -> bool:
     if first == "SHOW":
         return True
     if first in {"EXPLAIN", "DESCRIBE", "DESC"}:
-        rest = body.split(None, 1)[1] if " " in body else ""
+        parts = body.split(None, 1)
+        rest = parts[1] if len(parts) == 2 else ""
         words = rest.split(None, 1)
         if words and words[0].upper() == "ANALYZE":
             # EXPLAIN ANALYZE executes its statement, which must itself be a read.

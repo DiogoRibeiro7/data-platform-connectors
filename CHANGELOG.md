@@ -5,6 +5,13 @@ All notable changes to this package are recorded here. Versions follow semantic 
 
 ## [Unreleased]
 
+### Fixed
+
+- `relational.mysql.client.is_read_only_statement` reads the rest of an `EXPLAIN`, `DESCRIBE` or
+  `DESC` statement when its words are separated by tabs or newlines, not only spaces. Before, such
+  a statement was checked as if nothing followed the first word, so `EXPLAIN	DELETE	FROM	t`
+  and its `ANALYZE` form were accepted as reads. The same fix is in data-platform-lab.
+
 The provider registry and the documented provider profiles, and the lab's Parquet row reader
 and MySQL-protocol client and publication, extracted from `data-platform-lab` at the same source
 commit (see [PROVENANCE.md](PROVENANCE.md)). They use `data_platform_core.config.extensions` and
