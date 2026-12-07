@@ -19,6 +19,7 @@ import pytest
 from data_platform_core import observability as core_observability
 from data_platform_core import tables as core_tables
 from data_platform_core.broker import store as core_broker
+from data_platform_core.config import dotenv as core_dotenv
 from data_platform_core.config import extensions as core_extensions
 from data_platform_core.config import providers as core_providers
 from data_platform_core.documents import contracts as core_contracts
@@ -29,6 +30,7 @@ from dataexcept import DatabaseConnectionError, DependencyError
 
 import data_platform_connectors
 from data_platform_connectors import parquet
+from data_platform_connectors import vector as provider_neutral_vector
 from data_platform_connectors.analytical import engine as analytical_engine
 from data_platform_connectors.analytical.motherduck import publication as motherduck_publication
 from data_platform_connectors.document import publication
@@ -48,7 +50,11 @@ from data_platform_connectors.providers import registry as provider_registry
 from data_platform_connectors.relational.mysql import client as mysql_client
 from data_platform_connectors.relational.mysql import publication as mysql_publication
 from data_platform_connectors.relational.postgresql import run_metadata
+from data_platform_connectors.relational.tidb import capabilities as tidb_capabilities
+from data_platform_connectors.relational.tidb import identities as tidb_identities
+from data_platform_connectors.relational.tidb import quota as tidb_quota
 from data_platform_connectors.relational.tidb import settings as tidb
+from data_platform_connectors.relational.tidb import vector as tidb_vector
 from data_platform_connectors.streaming import kafka
 
 MODULES = sorted(
@@ -524,6 +530,23 @@ def test_the_publication_contract_is_core_s() -> None:
     assert vars(parquet)["Row"] is core_tables.Row
     assert mysql_publication.read_parquet_rows is parquet.read_parquet_rows
     assert issubclass(mysql_client.MySQLError, RuntimeError)
+
+
+def test_the_tidb_modules_use_core_the_registry_and_the_mysql_client() -> None:
+    """Nothing is copied: the provider model and dotenv are core's, the lookup the registry's."""
+    assert vars(tidb_capabilities)["provider"] is provider_registry.provider
+    assert vars(tidb_capabilities)["Capability"] is core_providers.Capability
+    assert vars(tidb_quota)["Measurement"] is core_providers.Measurement
+    assert vars(tidb_quota)["Basis"] is core_providers.Basis
+    assert vars(tidb_identities)["read_dotenv"] is core_dotenv.read_dotenv
+    assert vars(tidb_identities)["set_dotenv_values"] is core_dotenv.set_dotenv_values
+    for module in (tidb_capabilities, tidb_identities, tidb_quota):
+        assert vars(module)["MySQLError"] is mysql_client.MySQLError
+        assert vars(module)["MySQLClient"] is mysql_client.MySQLClient
+    assert vars(tidb_capabilities)["vector"] is tidb_vector
+    assert vars(tidb_quota)["PROVIDER_ID"] == tidb.PROVIDER_ID == "tidb-starter"
+    for name in ("synthetic_vectors", "cosine_distance", "l2_distance", "nearest", "Vector"):
+        assert getattr(tidb_vector, name) is getattr(provider_neutral_vector, name), name
 
 
 def test_the_document_contract_and_table_are_core_s() -> None:

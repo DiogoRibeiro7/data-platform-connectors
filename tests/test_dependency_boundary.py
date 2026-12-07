@@ -158,6 +158,10 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.relational.mysql",
         f"{PACKAGE}.relational.mysql.client",
         f"{PACKAGE}.relational.mysql.publication",
+        f"{PACKAGE}.relational.tidb.vector",
+        f"{PACKAGE}.relational.tidb.identities",
+        f"{PACKAGE}.relational.tidb.capabilities",
+        f"{PACKAGE}.relational.tidb.quota",
         *NO_EXTRA,
     } <= modules
 
@@ -222,6 +226,14 @@ def test_the_scan_sees_the_dynamic_pymongo_import() -> None:
 def test_the_atlas_client_imports_no_driver() -> None:
     """It speaks HTTP through ``urllib``: no client library, so it needs no extra either."""
     source = (SOURCE_ROOT / "document" / "mongodb" / "atlas.py").read_text(encoding="utf-8")
+    tops = {name.split(".", 1)[0] for _, name in _imported_names(ast.parse(source))}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
+
+
+@pytest.mark.parametrize("name", ["vector", "identities", "capabilities", "quota"])
+def test_the_tidb_modules_import_no_driver(name: str) -> None:
+    """They reach PyMySQL through the MySQL client they are given, never directly."""
+    source = (SOURCE_ROOT / "relational" / "tidb" / f"{name}.py").read_text(encoding="utf-8")
     tops = {name.split(".", 1)[0] for _, name in _imported_names(ast.parse(source))}
     assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
 
@@ -310,6 +322,13 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
             "import importlib\nimportlib.import_module('google.cloud.storage')\n",
             f"{PACKAGE}.object_storage.s3",
         ),
+        ("import pymysql\n", f"{PACKAGE}.relational.tidb.identities"),
+        ("from pymysql import connect\n", f"{PACKAGE}.relational.tidb.capabilities"),
+        (
+            "import importlib\nimportlib.import_module('pymysql')\n",
+            f"{PACKAGE}.relational.tidb.quota",
+        ),
+        ("import pyarrow\n", f"{PACKAGE}.relational.tidb.vector"),
     ],
 )
 def test_the_check_refuses_drivers_outside_their_extra_and_relative_imports(

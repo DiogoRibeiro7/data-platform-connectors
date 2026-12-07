@@ -24,6 +24,8 @@ requires, and the MotherDuck account uses core's `Rejected` (`data_platform_core
 Core's `tables`, `errors` and `documents.contracts` are identical to the lab's modules at that
 commit, so every publication's `PublicationError` is core's.
 The Cloud Storage and Pub/Sub adapters implement core's `BlobStore` and `EventBroker`.
+The TiDB vector, identity, capability and quota modules come from the same source commit too,
+with only their imports changed; they need no new extra.
 
 ### Added
 
@@ -129,6 +131,34 @@ The Cloud Storage and Pub/Sub adapters implement core's `BlobStore` and `EventBr
   `google.storage` and `google.pubsub`, and in each only its own client library, by full name;
   `google.errors` imports the standard library only. CI imports every module from the wheel
   with each of the `bigquery`, `gcs` and `pubsub` extras too.
+- TiDB (`data_platform_connectors.relational.tidb`), the lab's modules with only their imports
+  changed:
+  - `vector`: `VECTOR` literals and their parsing, float32 rounding, the column type, and the
+    distance, k-nearest-neighbour and vector-index SQL; it re-exports the provider-neutral
+    helpers of `data_platform_connectors.vector`;
+  - `identities`: `provision`, which creates the writer and reader identities
+    (`<prefix>.dpl_writer`, `<prefix>.dpl_reader`) with locally generated passwords and grants
+    on one database, `generate_password` and `granted_privileges`;
+  - `capabilities`: the reader and writer capability probes on permanent `dpl_probe_*` tables,
+    `discover`, and `CapabilityReport`, whose `describe()` looks `tidb-starter` up in the provider
+    registry;
+  - `quota`: `measure`, the storage and connection figures SQL can see as core `Measurement`s,
+    with request units unknown.
+  None needs an extra of its own: they work through a `MySQLClient`, whose connector needs
+  `mysql`.
+- Byte-equality tests frozen from the lab
+  ([`tests/test_lab_compatibility_tidb.py`](tests/test_lab_compatibility_tidb.py)), in 112
+  cases: the vector literals, parsing, float32 packing and SQL; the identity user names, grants,
+  settings-file keys, password length and alphabet (never a password) and refusals against a
+  fake administrator; every statement, parameter, outcome and report of the capability probes
+  against a recording client, with the registry holding the documented profile, a deployment's
+  verified provider, nothing, or another provider only; and the quota queries and `Measurement`s.
+- Tests moved from the lab: the TiDB vector tests, and the identity, probe and report tests that
+  need no cluster. New: a report without a registered provider, a report from the documented
+  profile, and quota figures assessed against the documented quotas.
+- The dependency boundary test covers the four TiDB modules, which import the standard library,
+  core and this package only, and the package test checks that they use core's provider model and
+  dotenv, the registry's `provider` and the MySQL client.
 
 ### Kept from data-platform-lab
 
@@ -155,6 +185,14 @@ The Cloud Storage and Pub/Sub adapters implement core's `BlobStore` and `EventBr
   install --extras gcp)", naming the lab's `gcp` extra, which this package does not have yet;
   the refusals of the inactive Cloud Storage and Pub/Sub adapters point to the lab's
   `docs/google-cloud.md`.
+- `CapabilityReport.describe()` looks `tidb-starter` up in the provider registry, as the lab's
+  did. The lab always had it registered; here, with nothing registered under that ID, it raises
+  the registry's `KeyError`, "Unknown provider 'tidb-starter'; known: .", the lab's lookup error.
+- The probe tables (`dpl_probe_events`, `dpl_probe_documents`, `dpl_probe_vectors`,
+  `dpl_probe_texts`) are permanent and reused, because the writer holds no `DROP` or `DELETE`;
+  the reader's refused `dpl_probe_reader_denied` is never created.
+- Every TiDB message is unchanged, including the identity refusal that advises "rerun with
+  --rotate <role>", an option of the lab's `tidb identities` command.
 
 ## [0.1.0] - 2026-12-07
 

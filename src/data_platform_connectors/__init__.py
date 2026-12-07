@@ -16,6 +16,8 @@ driver.
   ``mysql`` extra for PyMySQL), Neon PostgreSQL URLs (``relational.postgresql.neon``) and the
   PostgreSQL run-metadata store (``relational.postgresql.run_metadata``, ``postgresql`` extra
   for psycopg);
+* :mod:`~data_platform_connectors.relational.tidb` - TiDB vector SQL, identity provisioning,
+  capability probes and quota figures, over the MySQL client and with no extra of their own;
 * :mod:`~data_platform_connectors.document` - store-independent document publication
   (``document.publication``), MongoDB settings (``document.mongodb.settings``), the MongoDB
   document store (``document.mongodb.store``, ``mongodb`` extra for PyMongo) and the Atlas
