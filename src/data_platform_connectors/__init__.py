@@ -21,9 +21,13 @@ driver.
 * :mod:`~data_platform_connectors.google` - Google Cloud project, BigQuery, Firestore and
   federation settings (``google.settings``);
 * :mod:`~data_platform_connectors.vector` - provider-neutral vector validation, exact
-  distances and deterministic synthetic vectors.
+  distances and deterministic synthetic vectors;
+* :mod:`~data_platform_connectors.providers` - the provider registry a deployment fills with
+  its own providers (``providers.registry``) and the vendors' documented free-tier profiles
+  (``providers.documented``).
 
-The settings modules validate configuration without connecting and need no extra.
+The settings modules validate configuration without connecting and need no extra, and so do
+the provider modules.
 """
 
 __version__ = "0.1.0"

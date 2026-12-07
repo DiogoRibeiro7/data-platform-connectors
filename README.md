@@ -1,7 +1,8 @@
 # data-platform-connectors
 
 Database and storage adapters for the data platform, organised by category: object storage,
-streaming, relational, document and analytical databases, Google Cloud and vector helpers so far.
+streaming, relational, document and analytical databases, Google Cloud and vector helpers so far,
+plus the provider registry and the vendors' documented free-tier profiles.
 Each connector implements the protocols of
 [`data-platform-core`](https://github.com/DiogoRibeiro7/data-platform-core), and every driver or
 cloud SDK is an optional extra.
@@ -47,8 +48,9 @@ driver raises `dataexcept.DependencyError`, naming it: "boto3 is required for th
 infrastructure adapter", "confluent-kafka is required for Kafka broker support" or "psycopg is
 required for PostgreSQL metadata storage".
 
-The provider settings modules and `vector` need no extra: they import the standard library and
-core only, validate configuration without opening a connection, and never load a driver. The
+The provider settings modules, `vector` and the `providers` modules need no extra: they import the
+standard library and core only, validate configuration without opening a connection, and never
+load a driver. The
 drivers that use them (PyMySQL, pymongo, DuckDB, the Google client libraries, psycopg) arrive as
 extras with the adapters that need them.
 
@@ -69,6 +71,8 @@ extras with the adapters that need them.
 | `data_platform_connectors.analytical.motherduck.settings` | MotherDuck settings: token-only authentication passed in the DuckDB `config` mapping (never in a URI), `md:` URIs with SaaS mode, the target database and schema, and the token's expiry read locally |
 | `data_platform_connectors.google.settings` | Google Cloud identifiers and policy (never credentials): the project, BigQuery (dataset, location, mode, byte ceiling), Firestore, Workload Identity Federation, inactive future services, and credential-like names in `.env.gcp` |
 | `data_platform_connectors.vector` | provider-neutral vector helpers: validation, exact cosine and L2 distances, exact k-nearest neighbours, and deterministic synthetic vectors that are exact in float32 |
+| `data_platform_connectors.providers.registry` | the provider registry a deployment fills: `install_providers`, the `REGISTRATIONS` extension point, the live read-only `PROVIDERS` view, the `registry()` snapshot, and `provider`, `providers_for` and `assess` ([below](#provider-registry)) |
+| `data_platform_connectors.providers.documented` | the vendors' documented free-tier profiles (`PROFILES`), public facts only, and `drift`, which lists where a deployment's provider departs from its profile |
 
 The role catalogue in `roles` still names the lab's curated archive layout (the
 `research/curated` key prefix); it may move to the lakehouse package when that is extracted.
@@ -97,6 +101,58 @@ TiDB settings for the reader role are incomplete or invalid.; missing: TIDB_DATA
 deployment that wants a default sets it once at start-up (the lab will set its own); the default
 is validated exactly like a configured name. With the lab's value set, every output is the lab's
 own; [`tests/test_lab_compatibility.py`](tests/test_lab_compatibility.py) checks both modes.
+
+## Provider registry
+
+`data_platform_core.config.providers` is the provider model: capabilities, evidence, quotas,
+measurements and the threshold policy. This package holds the registry that reads it and the
+vendors' public facts, but no deployment's providers.
+
+`providers.registry` starts empty. A deployment registers its own `Provider` instances, keyed by
+provider ID, with `install_providers`, normally from a loader of the `REGISTRATIONS` extension
+point that its composition root adds, so that no lookup depends on which module was imported
+first:
+
+```python
+from data_platform_connectors.providers import registry
+
+
+def _register_providers() -> None:
+    from example_deployment import providers  # PROVIDERS: {provider_id: Provider}
+
+    registry.install_providers(providers.PROVIDERS)
+
+
+registry.REGISTRATIONS.add_loader(_register_providers)
+```
+
+Every lookup runs the pending loaders first: reading `PROVIDERS`, a live read-only view of the
+registry, and calling `registry()`, a read-only snapshot, `provider`, `providers_for` and
+`assess`. Providers keep the order in which they were first registered, and reports and
+assessments follow it. Registering an equal provider again does nothing, so a loader may run more
+than once; a different provider under a registered ID, or a key that is not its provider's ID,
+raises `data_platform_core.config.extensions.RegistryError` and registers nothing.
+
+`providers.documented.PROFILES` holds one profile per documented vendor plan: `cloudflare-r2`
+(R2 free tier), `neon` (Free), `tidb-starter` (TiDB Cloud Starter), `mongodb-atlas` (M0),
+`motherduck` (Lite), `bigquery` (BigQuery Sandbox) and `firestore` (free quota, Standard
+edition). A profile is a `Provider` with public vendor facts only; importing the module
+registers nothing, and a profile registered as it is offers no capability, because it is
+inactive. A deployment may build its providers from profiles with `dataclasses.replace`, and
+`drift(provider)` lists where one departs from its profile:
+
+| Field | In a documented profile | In a deployment's provider |
+|---|---|---|
+| `provider_id`, `supplier`, `category`, `engine` | the vendor's | the same |
+| `service`, `plan` | the vendor's service and plan | the same, optionally followed by a space and its own resources or conditions |
+| `capabilities` | `documented`, or `unsupported` where the vendor documents a capability as unavailable on the plan | the same, except that its own probes may raise `documented` to `verified` |
+| `quotas` | the documented free-tier limits, each with its source and any note | the same |
+| `docs` | the vendor's main free-tier page | its own documentation |
+| `env_file`, `spending_guard`, `auth`, `credential_references` | empty | its own |
+| `status` | `inactive`: documentation that nothing has contacted | its own |
+
+Free tiers change: every quota names the page it comes from, and the figures are those that
+`data-platform-lab` recorded at the source commit.
 
 ## Installation
 
@@ -146,6 +202,14 @@ makes on its client (configuration, produced messages, timeouts and committed of
 [`tests/test_lab_compatibility.py`](tests/test_lab_compatibility.py) freezes values computed by
 running the lab's own code at the source commit. As with core, logger names and the `__module__`
 of classes now start with `data_platform_connectors`.
+
+The provider registry's `provider`, `providers_for` and `assess` are the lab's, unchanged; they
+read the registry instead of a module-level dictionary. With the same providers registered, the
+provider report, the capability listings, the lookups and every quota assessment or error are the
+lab's bytes, whether the providers are installed directly or by a loader; and the documented
+profiles reproduce the public facts and the assessments of the lab's own registry. The rest of
+that registry (its services and plans as deployed, settings files, spending guards, statuses and
+setting names) describes the lab's deployment and stays there.
 
 Two client identifiers still name the lab, because the lab's tests and the metadata already
 recorded by MongoDB Atlas and MotherDuck depend on them: the MongoDB `appname` used when
