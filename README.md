@@ -43,6 +43,8 @@ project, bucket or host names.
 | `parquet` | `pyarrow` >=17.0.0 | `parquet.read_parquet_rows` (also re-exported by `relational.mysql.publication`) |
 | `mysql` | `PyMySQL` 1.x | the connector `relational.mysql.client.pymysql_connector` returns |
 | `mongodb` | `pymongo` 4.x | `MongoDocumentStore`, from its first connection |
+| `duckdb` | `duckdb` 2.x, from 2.0.1 | `AnalyticalEngine` sessions: local DuckDB, and MotherDuck through `analytical.motherduck.settings` |
+| `motherduck` | `duckdb` and `pyarrow` (>=17.0.0) | as `duckdb`, plus Arrow data: `AnalyticalEngine.arrow`, `.stream` and `.register`, and `analytical.motherduck.publication` |
 
 DataExcept is a required dependency: its exceptions (`StorageError`, `DependencyError`,
 `ServiceConnectionError`, `DatabaseConnectionError` and the others the adapters raise) are part
@@ -61,14 +63,23 @@ The MongoDB store keeps the lab's own error too: without PyMongo, `MongoDocument
 its sanitised `MongoStoreError` (a `RuntimeError`, not a `DependencyError`) when it first needs
 the driver, "connect failed: PyMongo is not installed (poetry install --extras mongodb)."
 
+The analytical engine keeps the lab's own error too: without DuckDB, opening a session
+raises `analytical.engine.AnalyticalError`, "connect failed under the local policy: DuckDB is not
+installed (poetry install --extras motherduck, or analytics)." The message is the lab's, unchanged;
+`analytics` is a lab extra, and here the extra is `duckdb` or `motherduck`. Building a
+publication's Arrow table without pyarrow raises `ModuleNotFoundError`, as in the lab, where
+pyarrow is always installed.
+
 The provider settings modules, `vector`, the `providers` modules, `relational.mysql.types` and
 `document.publication` need no extra: they import the standard library and core only, validate
 configuration without opening a connection, and never load a driver. Neither does the Atlas
 Administration API client (`document.mongodb.atlas`), which speaks HTTPS through `urllib`.
 `relational.mysql.publication` needs none to plan, verify or publish through a client: PyMySQL
-is loaded only when its connector connects, and pyarrow only when Parquet is read. The drivers
-the settings serve (DuckDB, the Google client libraries) arrive as extras with the adapters
-that need them.
+is loaded only when its connector connects, and pyarrow only when Parquet is read. Likewise,
+`analytical.motherduck.publication` plans without an extra and loads pyarrow only to build a
+plan's Arrow table, and `AnalyticalEngine` loads DuckDB only when a session first connects.
+The Google client libraries, which `google.settings` serves, arrive as extras with the
+adapters that need them.
 
 ## Modules
 
@@ -91,6 +102,9 @@ that need them.
 | `data_platform_connectors.document.mongodb.store` | `MongoDocumentStore`, a `DocumentSink` over one MongoDB database through PyMongo (`mongodb` extra, loaded on first use): `$jsonSchema` validators, unordered bulk upserts, the ledger, server facts and read-only inspection; every driver error becomes a `MongoStoreError` with a fixed category and the server's numeric code only |
 | `data_platform_connectors.document.mongodb.atlas` | `AtlasApi`, a minimal Atlas Administration API client (service-account token, cluster tier, access-list counts, one temporary, self-expiring access entry), `parse_cluster`, `runner_address` and `require_free_tier`; its errors carry the HTTP status and Atlas's `errorCode` only |
 | `data_platform_connectors.analytical.motherduck.settings` | MotherDuck settings: token-only authentication passed in the DuckDB `config` mapping (never in a URI), `md:` URIs with SaaS mode, the target database and schema, and the token's expiry read locally |
+| `data_platform_connectors.analytical.engine` | `AnalyticalEngine`, one query interface over local DuckDB and MotherDuck under exactly one explicit policy (`local`, the default, `remote` or `hybrid`) and never a fallback. The local policy refuses any statement or string parameter that names `md:` or the MotherDuck extension, turns extension auto-loading and auto-installing off, refuses community extensions and locks its configuration; remote sessions use SaaS mode (no local files or extensions) and cannot register local data; read-only sessions accept one `SELECT`, as typed by DuckDB's parser. Errors keep a fixed category and the DuckDB exception class, never the message; `explain` reads MotherDuck's `(L)`/`(R)` operator markers. Needs the `duckdb` extra |
+| `data_platform_connectors.analytical.motherduck.account` | the account behind a MotherDuck token (organisation match, plan, region; no user or organisation IDs), read in a hybrid session, and `require_account`, which refuses a token for another account, and hosted writes on any plan but Lite |
+| `data_platform_connectors.analytical.motherduck.publication` | reconciled publication of one pinned table: a content-addressed `<table>__<Parquet SHA-256[:12]>` table created by one `CREATE TABLE ... AS SELECT` with explicit casts, reconciled in a separate session (schema, row count, key uniqueness, column profile, content SHA-256), then accepted in the `dpl_publications` ledger, with `published`, `reused` or `recovered` receipts; `latest_accepted` and `ledger_rows` read the ledger. The Arrow table needs the `motherduck` extra |
 | `data_platform_connectors.google.settings` | Google Cloud identifiers and policy (never credentials): the project, BigQuery (dataset, location, mode, byte ceiling), Firestore, Workload Identity Federation, inactive future services, and credential-like names in `.env.gcp` |
 | `data_platform_connectors.parquet` | `read_parquet_rows`: every row of one Parquet file in the column order of a table contract, refusing other column names, another row count and non-finite numbers with core's `PublicationError`; needs the `parquet` extra |
 | `data_platform_connectors.vector` | provider-neutral vector helpers: validation, exact cosine and L2 distances, exact k-nearest neighbours, and deterministic synthetic vectors that are exact in float32 |
@@ -189,7 +203,8 @@ Poetry:
 ```toml
 [tool.poetry.dependencies]
 data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.1.0" }
-# or, with drivers as extras (any of s3, kafka, postgresql, parquet, mysql, mongodb):
+# or, with drivers as extras (any of s3, kafka, postgresql, parquet, mysql, mongodb, duckdb,
+# motherduck):
 # data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.1.0", extras = ["s3"] }
 ```
 
@@ -263,6 +278,18 @@ The comment on the Atlas access-list entry that `AtlasApi.grant` adds,
 entries the lab's CI adds, and keeps the request the lab's bytes. It is the module global
 `document.mongodb.atlas.COMMENT`, read on every call, so a deployment can set its own.
 
+The analytical engine and the MotherDuck account and publication modules are copied the same
+way, with `SourceTable`, `PublicationError` and `Rejected` taken from core
+(`data_platform_core.tables` and `data_platform_core.errors`). The module globals the lab's tests
+patch (`analytical.engine._duckdb` and `analytical.engine.import_module`, and
+`analytical.motherduck.publication.import_module`) are kept, and so are the `Policy` type, the
+local policy's guards, the connection configuration, every error message, the content-addressed
+table names, the ledger name and DDL, every statement with its parameters, and the receipts and
+account reports: [`tests/test_lab_compatibility_analytical.py`](tests/test_lab_compatibility_analytical.py)
+freezes them from the lab's own code at the source commit, with DuckDB and pyarrow replaced by
+recording stand-ins. The lab's Parquet export of query results (`analytical/export.py`) and the
+MotherDuck capability probes, quota report and command line stay in the lab.
+
 ## Development
 
 ```sh
@@ -283,12 +310,20 @@ connects, PyMySQL building a deferred (unconnected) connection from every argume
 connector passes, and pyarrow writing the Parquet files the row reader reads. CI runs the checks
 on Python 3.11 to 3.14 on Linux and on Windows at both ends of that range, builds the wheel and
 sdist, and imports every module from the wheel in a clean environment, once without extras and
-once with each of `s3`, `kafka`, `postgresql`, `parquet`, `mysql` and `mongodb`.
+once with each of `s3`, `kafka`, `postgresql`, `parquet`, `mysql`, `mongodb`, `duckdb` and
+`motherduck`.
 
 The MongoDB store is tested against an in-memory stand-in for PyMongo, and the Atlas client
 against a recording transport. With the `mongodb` extra installed, PyMongo is checked offline
 as well: it accepts the store's client arguments without connecting, and the store's error
 categories cover its own error classes.
+
+The analytical engine is tested against in-memory DuckDB databases and recording stand-ins for
+a DuckDB connection, and publication against an in-process stand-in for MotherDuck: one DuckDB
+database shared by a writing and a verifying session, each attached to `example_db`. In CI,
+the wheel with the `duckdb` or `motherduck` extra opens a local session and checks that its
+configuration is locked, with `motherduck` it registers a publication's Arrow table in that
+session, and without DuckDB it checks that the engine names the missing driver.
 
 ## Licence
 

@@ -13,13 +13,15 @@ All notable changes to this package are recorded here. Versions follow semantic 
   and its `ANALYZE` form were accepted as reads. The same fix is in data-platform-lab.
 
 The provider registry and the documented provider profiles, the lab's Parquet row reader and
-MySQL-protocol client and publication, and its document publication, MongoDB document store and
-Atlas Administration API client, extracted from `data-platform-lab` at the same source commit
-(see [PROVENANCE.md](PROVENANCE.md)). They use `data_platform_core.config.extensions`, core's
+MySQL-protocol client and publication, its document publication, MongoDB document store and
+Atlas Administration API client, and its analytical engine and MotherDuck account and
+publication, extracted from `data-platform-lab` at the same source commit (see
+[PROVENANCE.md](PROVENANCE.md)). They use `data_platform_core.config.extensions`, core's
 table contract (`data_platform_core.tables`) and its document contract
 (`data_platform_core.documents.contracts`), all new in core 0.2.0, which this package already
-requires. Core's `tables` and `documents.contracts` are identical to the lab's modules at that
-commit, so both publications' `PublicationError` is core's.
+requires, and the MotherDuck account uses core's `Rejected` (`data_platform_core.errors`).
+Core's `tables`, `errors` and `documents.contracts` are identical to the lab's modules at that
+commit, so every publication's `PublicationError` is core's.
 
 ### Added
 
@@ -78,6 +80,25 @@ commit, so both publications' `PublicationError` is core's.
   `relational.mysql.types`, `relational.mysql.publication` and `document.mongodb.atlas` import
   no driver. CI imports every module from the wheel with each of the `parquet`, `mysql` and
   `mongodb` extras too.
+- Analytical (`data_platform_connectors.analytical`):
+  - `engine`: `AnalyticalEngine` over local DuckDB and MotherDuck with explicit `local`, `remote`
+    and `hybrid` policies and no fallback; the local policy refuses MotherDuck references, turns
+    extension auto-loading off and locks its configuration; read-only sessions accept one
+    `SELECT`; errors are sanitised; execution plans are read from MotherDuck's markers;
+  - `motherduck.account`: the account behind a token, its organisation match, and the gate that
+    refuses another account's token and hosted writes on any plan but Lite;
+  - `motherduck.publication`: reconciled publication of one pinned table to a content-addressed
+    table, accepted in the `dpl_publications` ledger.
+- The extras `duckdb` (`duckdb >=2.0.1,<3.0`, the lab's constraint) and `motherduck` (`duckdb`
+  and `pyarrow`, under the `parquet` extra's constraint).
+- Byte-equality tests frozen from the lab
+  ([`tests/test_lab_compatibility_analytical.py`](tests/test_lab_compatibility_analytical.py)): the
+  engine's DuckDB connections and their configuration, the local policy's decisions, read-only
+  decisions from DuckDB's parser, every statement the engine and a publication send with its
+  parameters, the table names and ledger DDL, Arrow types, receipts and account reports.
+- The dependency boundary test allows `duckdb` only in `analytical.engine`, and `pyarrow` in
+  `analytical.motherduck.publication` as well as `parquet`. CI imports every module from the
+  wheel with each of the `duckdb` and `motherduck` extras too.
 
 ### Kept from data-platform-lab
 
@@ -96,6 +117,9 @@ commit, so both publications' `PublicationError` is core's.
   `DependencyError`.
 - The Atlas access-list comment `data-platform-lab CI runner (temporary)`
   (`document.mongodb.atlas.COMMENT`).
+- Without DuckDB, the engine raises its own `AnalyticalError` ("DuckDB is not installed (poetry
+  install --extras motherduck, or analytics)"), not a `DependencyError`; without pyarrow,
+  building a publication's Arrow table raises `ModuleNotFoundError`. Both are the lab's, unchanged.
 
 ## [0.1.0] - 2026-12-07
 

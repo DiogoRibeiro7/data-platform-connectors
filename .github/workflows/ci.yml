@@ -141,11 +141,15 @@ jobs:
               "boto3", "botocore", "confluent_kafka", "psycopg", "psycopg_binary", "pyarrow", "pymysql"
           }
           drivers |= {"pymongo", "bson", "gridfs"}  # the mongodb extra
+          drivers |= {"duckdb"}  # the duckdb and motherduck extras; pyarrow is above
           assert not loaded & drivers, "a module imported a driver eagerly"
 
           from dataexcept import DatabaseConnectionError, DependencyError
+          from data_platform_core.tables import SourceTable
 
           from data_platform_connectors import parquet
+          from data_platform_connectors.analytical.engine import AnalyticalEngine, AnalyticalError
+          from data_platform_connectors.analytical.motherduck.publication import TablePlan
           from data_platform_connectors.document.mongodb import store as mongodb_store
           from data_platform_connectors.document.mongodb.settings import resolve_mongodb
           from data_platform_connectors.object_storage.s3 import S3BlobStore
@@ -216,8 +220,9 @@ jobs:
                   "psycopg is required for PostgreSQL metadata storage",
               )
 
-          if extra == "parquet":
-              # pyarrow writes a file that the row reader reads back, in contract order.
+          if extra in {"parquet", "motherduck"}:
+              # pyarrow (in both extras) writes a file that the row reader reads back, in
+              # contract order.
               import pathlib
               import tempfile
 
@@ -298,6 +303,58 @@ jobs:
               else:
                   raise SystemExit("connected without the mongodb extra")
 
+          if extra in {"duckdb", "motherduck"}:
+              # The local engine runs in process: extension loading off, configuration locked.
+              import duckdb
+
+              with AnalyticalEngine.local() as engine:
+                  assert engine.scalar("SELECT 6 * 7") == 42
+                  assert engine.scalar("SELECT current_setting('lock_configuration')") is True
+                  try:
+                      engine.execute("SET autoload_known_extensions = true")
+                  except AnalyticalError:
+                      pass
+                  else:
+                      raise SystemExit("the local configuration is not locked")
+          else:
+              # Without DuckDB the engine raises the lab's sanitised error, naming DuckDB.
+              assert importlib.util.find_spec("duckdb") is None
+              try:
+                  AnalyticalEngine.local().query("SELECT 1")
+              except AnalyticalError as error:
+                  assert "DuckDB is not installed" in str(error), str(error)
+              else:
+                  raise SystemExit("queried without DuckDB")
+
+          # A publication plan needs no driver; its Arrow table needs pyarrow (parquet or motherduck).
+          source = SourceTable(
+              dataset_id="example.table",
+              name="example_table",
+              columns=(("id", "BIGINT"), ("label", "VARCHAR")),
+              keys=("id",),
+              catalog_sha256="c" * 64,
+              parquet_sha256="d" * 64,
+              rows=((1, "a"), (2, None)),
+          )
+          plan = TablePlan.build(source, "example_db", "main")
+          assert plan.table == "example_table__dddddddddddd"
+          if extra in {"parquet", "motherduck"}:
+              # pyarrow alone builds the table; registering it needs DuckDB as well.
+              table = plan.arrow_table()
+              assert [str(field.type) for field in table.schema] == ["int64", "string"]
+              if extra == "motherduck":
+                  with AnalyticalEngine.local() as engine:
+                      engine.register("source", table)
+                      assert engine.scalar("SELECT count(label) FROM source") == 1
+          else:
+              assert importlib.util.find_spec("pyarrow") is None
+              try:
+                  plan.arrow_table()
+              except ModuleNotFoundError:
+                  pass
+              else:
+                  raise SystemExit("built an Arrow table without pyarrow")
+
           installed = {d.metadata["Name"].lower() for d in importlib.metadata.distributions()}
           third_party = installed - {"data-platform-connectors", "pip", "setuptools", "wheel"}
           required = {"data-platform-core", "dataexcept"}
@@ -308,12 +365,15 @@ jobs:
               "parquet": {"pyarrow"},
               "mysql": {"pymysql"},
               "mongodb": {"pymongo", "dnspython"},
+              "duckdb": {"duckdb"},
+              "motherduck": {"duckdb", "pyarrow"},
           }
           if extra == "plain":
               assert third_party == required, f"unexpected distributions: {sorted(third_party)}"
           else:
               assert required | extras[extra] <= third_party, sorted(third_party)
               others = set().union(*(names for name, names in extras.items() if name != extra))
+              others -= extras[extra]  # duckdb and pyarrow each belong to two extras
               assert not others & third_party, sorted(others & third_party)
           print(f"{extra}: checked {len(names) + 1} modules from {location}")
           PY
@@ -366,6 +426,20 @@ jobs:
           "$RUNNER_TEMP/mongodb/bin/python" -m pip install --quiet "$(ls dist/*.whl)[mongodb]"
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/mongodb/bin/python" -I import_check.py mongodb
+
+      - name: Install the wheel with the duckdb extra and import every module
+        run: |
+          python -m venv "$RUNNER_TEMP/duckdb"
+          "$RUNNER_TEMP/duckdb/bin/python" -m pip install --quiet "$(ls dist/*.whl)[duckdb]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/duckdb/bin/python" -I import_check.py duckdb
+
+      - name: Install the wheel with the motherduck extra and import every module
+        run: |
+          python -m venv "$RUNNER_TEMP/motherduck"
+          "$RUNNER_TEMP/motherduck/bin/python" -m pip install --quiet "$(ls dist/*.whl)[motherduck]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/motherduck/bin/python" -I import_check.py motherduck
 
       - name: Upload the distributions
         if: matrix.python-version == '3.11'

@@ -21,7 +21,10 @@ driver.
   document store (``document.mongodb.store``, ``mongodb`` extra for PyMongo) and the Atlas
   Administration API client (``document.mongodb.atlas``);
 * :mod:`~data_platform_connectors.analytical` - MotherDuck settings
-  (``analytical.motherduck.settings``);
+  (``analytical.motherduck.settings``), the analytical engine over local DuckDB and MotherDuck
+  (``analytical.engine``, ``duckdb`` extra), and the MotherDuck account check and reconciled
+  table publication (``analytical.motherduck.account`` and ``.publication``, ``motherduck``
+  extra for the Arrow tables);
 * :mod:`~data_platform_connectors.google` - Google Cloud project, BigQuery, Firestore and
   federation settings (``google.settings``);
 * :mod:`~data_platform_connectors.parquet` - the contract-checked Parquet row reader
