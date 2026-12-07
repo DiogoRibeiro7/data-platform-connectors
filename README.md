@@ -42,7 +42,7 @@ project, bucket or host names.
 | `postgresql` | `psycopg[binary]` 3.x | `PostgresRunStore.connect` |
 | `parquet` | `pyarrow` >=17.0.0 | `parquet.read_parquet_rows` (also re-exported by `relational.mysql.publication`) |
 | `mysql` | `PyMySQL` 1.x | the connector `relational.mysql.client.pymysql_connector` returns |
-| `mongodb` | `pymongo` 4.x | `MongoDocumentStore`, from its first connection |
+| `mongodb` | `pymongo` 4.x | `MongoDocumentStore`, from its first connection, and so the MongoDB capability probes and quota figures that run through it |
 | `duckdb` | `duckdb` 2.x, from 2.0.1 | `AnalyticalEngine` sessions: local DuckDB, and MotherDuck through `analytical.motherduck.settings` |
 | `motherduck` | `duckdb` and `pyarrow` (>=17.0.0) | as `duckdb`, plus Arrow data: `AnalyticalEngine.arrow`, `.stream` and `.register`, and `analytical.motherduck.publication` |
 | `bigquery` | `google-auth` 2.x, `google-cloud-bigquery` 3.x and `pyarrow` (>=17.0.0) | `google.bigquery.default_client`, and `BigQueryAdapter.arrow` (pyarrow); the `google.auth` functions that need google-auth |
@@ -86,7 +86,10 @@ always has pyarrow through pyiceberg, and google-cloud-bigquery lists it only un
 The provider settings modules, `vector`, the `providers` modules, `relational.mysql.types` and
 `document.publication` need no extra: they import the standard library and core only, validate
 configuration without opening a connection, and never load a driver. Neither does the Atlas
-Administration API client (`document.mongodb.atlas`), which speaks HTTPS through `urllib`.
+Administration API client (`document.mongodb.atlas`), which speaks HTTPS through `urllib`, nor
+the capability probes and quota figures (`document.mongodb.capabilities`,
+`document.mongodb.quota`), which reach PyMongo only through the `MongoDocumentStore` they are
+given.
 `relational.mysql.publication` needs none to plan, verify or publish through a client: PyMySQL
 is loaded only when its connector connects, and pyarrow only when Parquet is read. Likewise,
 `analytical.motherduck.publication` plans without an extra and loads pyarrow only to build a
@@ -124,6 +127,8 @@ report needs none.
 | `data_platform_connectors.document.publication` | store-independent publication of one pinned table: `DocumentPlan` (the content-addressed collection `<name>__<Parquet SHA-256[:12]>`, documents built by core's `DocumentContract`, a canonical content hash), `publish` (idempotent upserts, verified through a separate reader, then recorded in the `dpl_publications` ledger, or reused), `verify`, the `DocumentSink` protocol, and `LEDGER` and `Document` for other document stores |
 | `data_platform_connectors.document.mongodb.store` | `MongoDocumentStore`, a `DocumentSink` over one MongoDB database through PyMongo (`mongodb` extra, loaded on first use): `$jsonSchema` validators, unordered bulk upserts, the ledger, server facts and read-only inspection; every driver error becomes a `MongoStoreError` with a fixed category and the server's numeric code only |
 | `data_platform_connectors.document.mongodb.atlas` | `AtlasApi`, a minimal Atlas Administration API client (service-account token, cluster tier, access-list counts, one temporary, self-expiring access entry), `parse_cluster`, `runner_address` and `require_free_tier`; its errors carry the HTTP status and Atlas's `errorCode` only |
+| `data_platform_connectors.document.mongodb.capabilities` | capability discovery for MongoDB: probes for CRUD, `$jsonSchema` validation, aggregation, transactions, change streams, text indexes, vector storage, exact similarity in an aggregation pipeline and, opt-in (`search=True`), Atlas Search and Atlas Vector Search; `discover` runs them in `dpl_probe_*` collections and drops those (and their search indexes) at the end; `CapabilityReport` keeps a probe's outcome apart from the registered provider's documented evidence; `search_index_total` counts the Atlas Search indexes the login can list |
+| `data_platform_connectors.document.mongodb.quota` | `measure`: the free-tier consumption a database login can observe, as core `Measurement`s with their basis (storage *estimated* from `dbStats`; databases, collections and search indexes *measured* with a cluster-wide role, otherwise a *lower bound*; connections, operations and transfer *unknown*, never zero) |
 | `data_platform_connectors.analytical.motherduck.settings` | MotherDuck settings: token-only authentication passed in the DuckDB `config` mapping (never in a URI), `md:` URIs with SaaS mode, the target database and schema, and the token's expiry read locally |
 | `data_platform_connectors.analytical.engine` | `AnalyticalEngine`, one query interface over local DuckDB and MotherDuck under exactly one explicit policy (`local`, the default, `remote` or `hybrid`) and never a fallback. The local policy refuses any statement or string parameter that names `md:` or the MotherDuck extension, turns extension auto-loading and auto-installing off, refuses community extensions and locks its configuration; remote sessions use SaaS mode (no local files or extensions) and cannot register local data; read-only sessions accept one `SELECT`, as typed by DuckDB's parser. Errors keep a fixed category and the DuckDB exception class, never the message; `explain` reads MotherDuck's `(L)`/`(R)` operator markers. Needs the `duckdb` extra |
 | `data_platform_connectors.analytical.motherduck.account` | the account behind a MotherDuck token (organisation match, plan, region; no user or organisation IDs), read in a hybrid session, and `require_account`, which refuses a token for another account, and hosted writes on any plan but Lite |
@@ -177,6 +182,19 @@ while the state is unknown; nothing here changes billing settings. Cloud Storage
 billing, so they stay inactive: `storage.open_store` and `pubsub.open_broker` refuse while
 `GCS_BUCKET` or `PUBSUB_TOPIC` is empty, and their adapters are exercised only against fakes. No
 module creates a bucket, a topic or a subscription.
+
+### MongoDB probe vectors have a neutral seed
+
+In `data-platform-lab`, the capability probes seeded their synthetic vectors with the name of the
+lab's own Atlas cluster. Here the seed is `document.mongodb.capabilities.VECTOR_SEED`,
+`"dpl-probe"` by default: a module global read on every call, so a deployment that wants its
+own vectors sets it once at start-up (the lab will set its own). The seed changes the vectors
+the probes write and query, and so the documents and queries they send, and can change the
+overlap with exact search that the Vector Search probe reports; in the frozen scenarios no
+probe passes, fails or is skipped differently. With the lab's seed set, every call and outcome
+is the lab's own;
+[`tests/test_lab_compatibility_mongodb.py`](tests/test_lab_compatibility_mongodb.py) checks
+both seeds.
 
 ## Provider registry
 
@@ -266,9 +284,10 @@ Module globals that the lab's tests patch, such as `object_storage.s3.import_mod
 `streaming.kafka.import_module`, `relational.postgresql.run_metadata.import_module`,
 `relational.mysql.client.import_module`, `parquet.import_module`,
 `document.mongodb.store.import_module` and `document.mongodb.atlas.urlopen`, are kept, and so
-is every error message. The one intended behaviour change is the TiDB default database
-([above](#tidb-has-no-default-database)). The storage contract is re-exported from core rather
-than copied, so `data_platform_connectors.object_storage.local.StorageKeyError` *is*
+is every error message. The intended behaviour changes are the TiDB default database
+([above](#tidb-has-no-default-database)) and the seed of the MongoDB probe vectors
+([above](#mongodb-probe-vectors-have-a-neutral-seed)). The storage contract is re-exported from
+core rather than copied, so `data_platform_connectors.object_storage.local.StorageKeyError` *is*
 `data_platform_core.storage.store.StorageKeyError`; the broker and run-store adapters use core's
 `BrokerMessage` and `RunMetadata` directly, and the MySQL publication, the Parquet reader and
 document publication core's table contract (`data_platform_core.tables`), so their
@@ -296,6 +315,15 @@ outcome and error message:
 [`tests/test_lab_compatibility_documents.py`](tests/test_lab_compatibility_documents.py)
 freezes them the same way.
 
+Every command the MongoDB capability probes send through the store (documents, validators,
+pipelines, sessions, change-stream options, text, Atlas Search and Atlas Vector Search index
+definitions and queries), the cleanup that follows, the capability reports, the quota
+`Measurement`s and `search_index_total` are the lab's bytes as well, for results that pass, fail
+or are skipped:
+[`tests/test_lab_compatibility_mongodb.py`](tests/test_lab_compatibility_mongodb.py) freezes
+them with the lab's vector seed set, and the vector scenarios again with the default seed. The
+probes keep the lab's collection and index names (`dpl_probe_*`).
+
 The provider registry's `provider`, `providers_for` and `assess` are the lab's, unchanged; they
 read the registry instead of a module-level dictionary. With the same providers registered, the
 provider report, the capability listings, the lookups and every quota assessment or error are the
@@ -317,6 +345,7 @@ The comment on the Atlas access-list entry that `AtlasApi.grant` adds,
 `data-platform-lab CI runner (temporary)`, is kept unchanged too: it labels the temporary
 entries the lab's CI adds, and keeps the request the lab's bytes. It is the module global
 `document.mongodb.atlas.COMMENT`, read on every call, so a deployment can set its own.
+`document.mongodb.capabilities.VECTOR_SEED` is such a global too.
 
 The analytical engine and the MotherDuck account and publication modules are copied the same
 way, with `SourceTable`, `PublicationError` and `Rejected` taken from core
@@ -372,6 +401,22 @@ KeyError: "Unknown provider 'tidb-starter'; known: ."
 A deployment registers its own `tidb-starter` provider before asking for a report, or
 `providers.documented.TIDB_STARTER`, whose evidence is all `documented`.
 
+### MongoDB capability reports need a registered provider
+
+`CapabilityReport.describe()` compares each probe's outcome with the documented evidence of the
+provider the report names, read from the provider registry
+([above](#provider-registry)). The probes, `discover`, `CapabilityReport.outcome`, `cleanup`,
+`search_index_total` and `quota.measure` need no registry, but until a deployment registers that
+provider, `describe()` raises the registry's own error:
+
+```text
+KeyError: "Unknown provider 'mongodb-atlas'; known: ."
+```
+
+With the documented profile (`providers.documented.MONGODB_ATLAS`) registered as it is, every
+capability reads `documented`; a deployment whose probes have run raises the evidence it has
+verified in its own provider.
+
 ## Development
 
 ```sh
@@ -395,10 +440,10 @@ sdist, and imports every module from the wheel in a clean environment, once with
 once with each of `s3`, `kafka`, `postgresql`, `parquet`, `mysql`, `mongodb`, `duckdb`,
 `motherduck`, `bigquery`, `gcs` and `pubsub`.
 
-The MongoDB store is tested against an in-memory stand-in for PyMongo, and the Atlas client
-against a recording transport. With the `mongodb` extra installed, PyMongo is checked offline
-as well: it accepts the store's client arguments without connecting, and the store's error
-categories cover its own error classes.
+The MongoDB store, the capability probes and the quota figures are tested against an
+in-memory stand-in for PyMongo, and the Atlas client against a recording transport. With the
+`mongodb` extra installed, PyMongo is checked offline as well: it accepts the store's client
+arguments without connecting, and the store's error categories cover its own error classes.
 
 The analytical engine is tested against in-memory DuckDB databases and recording stand-ins for
 a DuckDB connection, and publication against an in-process stand-in for MotherDuck: one DuckDB

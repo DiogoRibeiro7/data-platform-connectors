@@ -29,12 +29,14 @@ from data_platform_core.tables import SourceTable
 from dataexcept import DatabaseConnectionError, DependencyError
 
 import data_platform_connectors
-from data_platform_connectors import parquet
+from data_platform_connectors import parquet, vector
 from data_platform_connectors import vector as provider_neutral_vector
 from data_platform_connectors.analytical import engine as analytical_engine
 from data_platform_connectors.analytical.motherduck import publication as motherduck_publication
 from data_platform_connectors.document import publication
 from data_platform_connectors.document.mongodb import atlas as mongodb_atlas
+from data_platform_connectors.document.mongodb import capabilities as mongodb_capabilities
+from data_platform_connectors.document.mongodb import quota as mongodb_quota
 from data_platform_connectors.document.mongodb import settings as mongodb_settings
 from data_platform_connectors.document.mongodb import store as mongodb_store
 from data_platform_connectors.google import auth as google_auth
@@ -557,6 +559,21 @@ def test_the_document_contract_and_table_are_core_s() -> None:
     assert vars(mongodb_store)["LEDGER"] == publication.LEDGER == "dpl_publications"
     assert vars(mongodb_store)["MongoSettings"] is mongodb_settings.MongoSettings
     assert vars(mongodb_atlas)["AtlasApiSettings"] is mongodb_settings.AtlasApiSettings
+
+
+def test_the_capability_and_quota_modules_use_the_registry_core_and_the_store() -> None:
+    """Probes read the registry and measure with core's model through the store, not copies."""
+    assert vars(mongodb_capabilities)["provider"] is provider_registry.provider
+    assert vars(mongodb_capabilities)["Capability"] is core_providers.Capability
+    assert vars(mongodb_capabilities)["vector"] is vector
+    for name in ("MongoDocumentStore", "MongoStoreError", "guard"):
+        assert vars(mongodb_capabilities)[name] is getattr(mongodb_store, name), name
+    assert vars(mongodb_quota)["Measurement"] is core_providers.Measurement
+    assert vars(mongodb_quota)["Basis"] is core_providers.Basis
+    assert vars(mongodb_quota)["search_index_total"] is mongodb_capabilities.search_index_total
+    for name in ("MongoDocumentStore", "MongoStoreError"):
+        assert vars(mongodb_quota)[name] is getattr(mongodb_store, name), name
+    assert vars(mongodb_quota)["PROVIDER_ID"] == mongodb_settings.PROVIDER_ID == "mongodb-atlas"
 
 
 def test_every_module_imports_without_the_duckdb_and_motherduck_extras() -> None:

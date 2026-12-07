@@ -13,14 +13,15 @@ All notable changes to this package are recorded here. Versions follow semantic 
   and its `ANALYZE` form were accepted as reads. The same fix is in data-platform-lab.
 
 The provider registry and the documented provider profiles, the lab's Parquet row reader and
-MySQL-protocol client and publication, its document publication, MongoDB document store and
-Atlas Administration API client, its analytical engine and MotherDuck account and publication,
-and its Google Cloud clients (errors, credentials, project and billing state, BigQuery, Cloud
-Storage and Pub/Sub), extracted from `data-platform-lab` at the same source commit (see
-[PROVENANCE.md](PROVENANCE.md)). They use `data_platform_core.config.extensions`, core's
-table contract (`data_platform_core.tables`) and its document contract
-(`data_platform_core.documents.contracts`), all new in core 0.2.0, which this package already
-requires, and the MotherDuck account uses core's `Rejected` (`data_platform_core.errors`).
+MySQL-protocol client and publication, its document publication, MongoDB document store,
+Atlas Administration API client, MongoDB capability probes and quota figures, its analytical
+engine and MotherDuck account and publication, and its Google Cloud clients (errors,
+credentials, project and billing state, BigQuery, Cloud Storage and Pub/Sub), extracted from
+`data-platform-lab` at the same source commit (see [PROVENANCE.md](PROVENANCE.md)). They use
+`data_platform_core.config.extensions`, core's table contract (`data_platform_core.tables`) and
+its document contract (`data_platform_core.documents.contracts`), all new in core 0.2.0, which
+this package already requires, and the MotherDuck account uses core's `Rejected`
+(`data_platform_core.errors`).
 Core's `tables`, `errors` and `documents.contracts` are identical to the lab's modules at that
 commit, so every publication's `PublicationError` is core's.
 The Cloud Storage and Pub/Sub adapters implement core's `BlobStore` and `EventBroker`.
@@ -72,18 +73,34 @@ with only their imports changed; they need no new extra.
     `guard` and `load_driver`;
   - `atlas`: `AtlasApi`, the Atlas Administration API client over `urllib` (no extra), with
     `AtlasApiError`, `ClusterTier`, `parse_cluster`, `runner_address`, `require_free_tier`
-    and `TierRejected`.
+    and `TierRejected`;
+  - `capabilities`: capability discovery through a `MongoDocumentStore` (no driver import of its
+    own): the CRUD, validation, aggregation, transaction, change-stream, text-index,
+    vector-storage and exact-similarity probes and, with `search=True`, the Atlas Search and
+    Atlas Vector Search probes; `discover`, `cleanup`, `CapabilityReport`, `ProbeResult`,
+    `ProbeMismatch`, `ProbeSkipped`, `similarity_pipeline`, `search_index_total` and the
+    `VECTOR_SEED` module global;
+  - `quota`: `measure`, the free-tier consumption a database login can observe as core
+    `Measurement`s, each with its basis (`estimated`, `measured` or `lower-bound`), and no value
+    where the Free tier does not expose a figure to a database login.
 - Byte-equality tests frozen from the lab
   ([`tests/test_lab_compatibility_documents.py`](tests/test_lab_compatibility_documents.py)):
   collection names, document identifiers, content hashes and ledger entries, every call the
   store makes on PyMongo and every request the Atlas client sends, with every outcome and
   error message.
+- Byte-equality tests frozen from the lab for the capability probes and quota figures
+  ([`tests/test_lab_compatibility_mongodb.py`](tests/test_lab_compatibility_mongodb.py)): every
+  command the probes send through the store, the search-index definitions and queries, the
+  cleanup, the capability reports, the quota `Measurement`s and `search_index_total`, for
+  results that pass, fail or are skipped, with the lab's vector seed set; and the vector
+  scenarios again with the default seed. The lab's capability and quota tests that need no
+  cluster moved here too.
 - The dependency boundary test covers `providers` and `document.publication` (the standard
   library and core only) and allows `pyarrow` only in `parquet`, `pymysql` only in
   `relational.mysql.client` and `pymongo` only in `document.mongodb.store`;
-  `relational.mysql.types`, `relational.mysql.publication` and `document.mongodb.atlas` import
-  no driver. CI imports every module from the wheel with each of the `parquet`, `mysql` and
-  `mongodb` extras too.
+  `relational.mysql.types`, `relational.mysql.publication`, `document.mongodb.atlas`,
+  `document.mongodb.capabilities` and `document.mongodb.quota` import no driver. CI imports
+  every module from the wheel with each of the `parquet`, `mysql` and `mongodb` extras too.
 - Analytical (`data_platform_connectors.analytical`):
   - `engine`: `AnalyticalEngine` over local DuckDB and MotherDuck with explicit `local`, `remote`
     and `hybrid` policies and no fallback; the local policy refuses MotherDuck references, turns
@@ -160,6 +177,15 @@ with only their imports changed; they need no new extra.
   core and this package only, and the package test checks that they use core's provider model and
   dotenv, the registry's `provider` and the MySQL client.
 
+### Differs from data-platform-lab
+
+- **The MongoDB probe vectors have a neutral seed.**
+  `document.mongodb.capabilities.VECTOR_SEED` is `"dpl-probe"` (the lab seeded the probe
+  vectors with the name of its own Atlas cluster). It is a module global read on every call, so
+  the lab sets its own value at start-up and keeps its probe vectors, and every call and report,
+  byte for byte. Under another seed no frozen probe passes, fails or is skipped differently; the
+  overlap with exact search that the Vector Search probe reports can differ.
+
 ### Kept from data-platform-lab
 
 - Without pyarrow, `read_parquet_rows` lets the `ModuleNotFoundError` through, and without
@@ -177,6 +203,17 @@ with only their imports changed; they need no new extra.
   `DependencyError`.
 - The Atlas access-list comment `data-platform-lab CI runner (temporary)`
   (`document.mongodb.atlas.COMMENT`).
+- The probes' collection and index names (`dpl_probe_*`, with `dpl_probe_search` and
+  `dpl_probe_vector`), the Free-tier limit of three search indexes, the waits and every probe
+  message. `cleanup` drops every probe collection, and with it any search index a probe made.
+- `CapabilityReport.describe()` reads the provider it names from the registry, which starts
+  empty: until a deployment registers that provider (for example `mongodb-atlas`), it raises the
+  registry's `KeyError` ("Unknown provider 'mongodb-atlas'; known: ."). The probes, `discover`
+  and `quota.measure` need no registry.
+- A probe whose input is missing (the probe vectors for exact similarity and Atlas Vector Search,
+  the probe texts for Atlas Search) is reported `failed` with the detail
+  "unexpected ProbeSkipped", not `skipped`: it raises `ProbeSkipped` inside the store's `guard`,
+  which turns any exception other than a `MongoStoreError` into a sanitised one.
 - Without DuckDB, the engine raises its own `AnalyticalError` ("DuckDB is not installed (poetry
   install --extras motherduck, or analytics)"), not a `DependencyError`; without pyarrow,
   building a publication's Arrow table raises `ModuleNotFoundError`. Both are the lab's, unchanged.
