@@ -9,7 +9,7 @@ packages = [{ include = "data_platform_connectors", from = "src" }]
 
 [tool.poetry.dependencies]
 python = ">=3.11,<3.15"
-data-platform-core = { git = "https://github.com/DiogoRibeiro7/data-platform-core.git", tag = "v0.1.0" }
+data-platform-core = { git = "https://github.com/DiogoRibeiro7/data-platform-core.git", tag = "v0.2.0" }
 # Required: object_storage.s3 imports it at module level and its errors are public API.
 DataExcept = "1.2.0"
 # Drivers are optional extras, imported only by the modules that need them
