@@ -123,6 +123,13 @@ database (`connect`, `capabilities`, `inspect`, `quota`, `publish --apply` and `
 `mongodb`. `check` and a publication's preview need no extra, and `tier` and `access` reach the
 Atlas Administration API through `urllib`.
 
+`cli.google` and `cli.google_runtime` import no Google library either: they reach google-auth,
+google-cloud-bigquery, google-cloud-firestore and pyarrow only through the `google` modules,
+which load each one when a command first needs it. `gcp check` and a publication plan (`publish`
+without `--apply`) need no extra; without google-auth, every command that loads credentials
+exits 3 with the lab's sanitised error, "load credentials failed: google-auth is not installed
+(poetry install --extras gcp).", and the `gcp` extra installs everything the three commands use.
+
 ## Modules
 
 | Module | Contents |
@@ -145,6 +152,8 @@ Atlas Administration API through `urllib`.
 | `data_platform_connectors.cli.config` | the configuration CLI, `main(argv, environ=...)`: `files`, `check` (a storage role or named settings, never a value), `roles`, and `providers` and `quota` over the provider registry ([below](#the-configuration-and-tidb-clis-read-the-provider-registry)) |
 | `data_platform_connectors.cli.tidb` | the TiDB CLI, `main(argv, environ=...)`: `check`, `connect`, `identities`, `capabilities`, `publish`, `verify`, `tiflash` and `quota`, each printing one value-free JSON document, with the administrator refused in GitHub Actions and exact pins resolved through `cli.support` |
 | `data_platform_connectors.cli.mongodb` | the MongoDB CLI, `main(argv, environ=..., driver=..., transport=...)`: `check`, `connect`, `tier`, `access` (one temporary access-list entry for one public address), `capabilities`, `inspect`, `quota`, `publish` and `reconcile`, each printing one value-free JSON document; hosted writes need the Free tier read through the Atlas Administration API and pass a quota gate, and exact pins are resolved through `cli.support` ([below](#the-mongodb-cli-reads-the-provider-registry)) |
+| `data_platform_connectors.cli.google` | the Google Cloud CLIs, `gcp_main` (`check`, `auth`, `health`, `capabilities`, `quota`), `bigquery_main` (`inspect`, `query-plan`, `query`, `publish`, `verify`, `publications`) and `firestore_main` (`inspect`, `query`, `publish`, `verify`), each `(argv, environ=..., hooks=...)` and printing one JSON document that never holds a token or a credential file; and `quota_gate`, the publications' quota gate, which refuses while a required figure is unmeasured or the gate stops the write |
+| `data_platform_connectors.cli.google_runtime` | what the three Google CLIs share: `Hooks` (every Google touchpoint, injectable), `Session` (Application Default Credentials under the credential policy, the billing state read once and enforced before any adapter opens, and the BigQuery and Firestore adapters), and `run` and `fail`, which map failures to sanitised JSON and the exit codes 2, 3 and 4 and close every session |
 | `data_platform_connectors.relational.postgresql.neon` | `neon_connection_urls`: the PostgreSQL URLs (`DATABASE_URL_UNPOOLED`, `DATABASE_URL`) from an explicit Neon-generated dotenv file, with errors that never echo a value |
 | `data_platform_connectors.relational.postgresql.run_metadata` | `PostgresRunStore`, core's `RunStore` in PostgreSQL: upserts run snapshots (warnings, errors and extra as JSONB), reads one run or the most recent, and claims a run with a session advisory lock; `connect` needs the `postgresql` extra |
 | `data_platform_connectors.document.mongodb.settings` | MongoDB settings: the connection string built at runtime from canonical parts (or a literal or legacy URI that must agree with them), `client_options()` for `pymongo.MongoClient`, and the Atlas Administration API service account |
@@ -494,7 +503,8 @@ operators, `array-contains` and `array-contains-any`, which google-cloud-firesto
 its own `ValueError` (it spells them with underscores); nothing in either package filters with
 them. The write probe commits its batch outside `errors.guard`, as in the lab, so a failure
 there leaves `firestore_probes` as the client library's own exception, unsanitised. The runtime
-and the `gcp` command line, with the quota gate that fails closed, stay in the lab.
+and the command lines, with the quota gate that fails closed, are `cli.google_runtime` and
+`cli.google` ([below](#the-google-cli-reads-the-provider-registry)).
 
 The TiDB vector, identity, capability and quota modules are the lab's as well, with only their
 imports changed. Their vector literals and statements and the float32 packing, the identity user
@@ -542,6 +552,25 @@ names it, and, from the modules the CLI calls, a local deployment's client `appn
 well: an abbreviated option of a command (`capabilities --wait 5`) is accepted, because only the
 top-level parser refuses abbreviations, and `publish --apply --batch-size 0` lets the
 publication's `ValueError` through instead of exiting with a JSON error.
+The Google Cloud CLI and its runtime (`cli.google` and `cli.google_runtime`) are the lab's
+`gcp/cli.py` and `gcp/runtime.py`, with only their imports changed; the lab's quota gate for
+publications, `quota_gate`, moved with them and is `cli.google.quota_gate`. They stay plain
+functions, `gcp_main`, `bigquery_main` and `firestore_main`, and the lab's
+`data-platform-lab gcp`, `bigquery` and `firestore` keep calling them. Their module globals
+(`cli.google.pinned_source`, which the lab's tests patch, and the default `Hooks`, which load the
+real libraries) stay module globals with the same names, and the `prog` strings, every help
+text, message, refusal and sanitised error, the exit codes and the JSON the commands print and
+write are the lab's bytes, and so is what the commands do and in which order: the credentials,
+REST requests and clients they open, every query, load, read and write, and every session
+closed. Billing still fails closed: with billing enabled while `GCP_ALLOW_BILLING` is false,
+every command that loads credentials stops before it touches a service; writes are refused
+while the billing state is unknown; and standard BigQuery mode needs `GCP_ALLOW_BILLING=true`.
+[`tests/test_lab_compatibility_cli_google.py`](tests/test_lab_compatibility_cli_google.py)
+freezes all of it in 214 cases, run against recording stand-ins for google-auth and its REST
+session, google-cloud-bigquery, google-cloud-firestore and pyarrow, from the same commit and on
+Python 3.11 to 3.14, with the same normalisation. For the same reason the strings that name the
+lab are kept: the `prog` strings `data-platform-lab gcp`, `data-platform-lab bigquery` and
+`data-platform-lab firestore`, and the module docstring of `cli.google`.
 
 ### TiDB capability reports need a registered provider
 
@@ -648,6 +677,23 @@ deployment" note and assesses nothing, but its `publish --apply` still runs the 
 raises `KeyError` unless a registered `mongodb` provider declares the quotas the figures name.
 The lab's own local provider declares none, so there the command raises
 `KeyError: "mongodb has no quota named 'storage'."`, and so it does here.
+### The Google CLI reads the provider registry
+
+`cli.google`'s `gcp capabilities` describes its report through the registry
+([above](#google-capability-reports-need-registered-providers)), and `gcp quota` and the quota
+gate of `bigquery publish --apply` and `firestore publish --apply` (`quota_gate`) assess the
+figures with the registry's `assess`, as the lab's read the lab's registry, in which `bigquery`
+and `firestore` are always registered. Until a deployment registers both, they raise the
+registry's `KeyError`, which `cli.google_runtime.run` lets through after closing every session,
+as the lab's would:
+
+```text
+KeyError: "Unknown provider 'bigquery' in measurements."
+```
+
+The other commands need no registry. With `providers.documented.BIGQUERY` and
+`providers.documented.FIRESTORE` registered, the gate decides over their documented quotas and
+still refuses a publication while a figure it needs is unmeasured.
 
 ## Development
 

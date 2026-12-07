@@ -533,7 +533,45 @@ jobs:
           else:
               google_refused(lambda: pubsub.default_clients(adc), "--extras pubsub)")
 
-          installed = {d.metadata["Name"].lower() for d in importlib.metadata.distributions()}
+          # The Google CLI checks its settings without any library; without google-auth, a
+          # command that authenticates exits 3 naming the gcp extra. Nothing here authenticates
+          # with google-auth installed.
+          from data_platform_connectors.cli import google as google_cli
+
+
+          def google_command(argv):
+              """Run the gcp command on neutral settings; return its exit status and report."""
+              output = io.StringIO()
+              status = 0
+              with contextlib.redirect_stdout(output):
+                  try:
+                      google_cli.gcp_main(argv, environ=google_environ)
+                  except SystemExit as error:
+                      status = error.code
+              return status, json.loads(output.getvalue())
+
+
+          google_environ = {
+              "GOOGLE_CLOUD_PROJECT": "example-project-1",
+              "GOOGLE_CLOUD_PROJECT_NUMBER": "123456789012",
+              "GCP_AUTH_MODE": "adc",
+              "GCP_WORKLOAD_IDENTITY_PROVIDER": (
+                  "projects/123456789012/locations/global/workloadIdentityPools/example-pool"
+                  "/providers/example-provider"
+              ),
+              "GCP_SERVICE_ACCOUNT": "example-ci@example-project-1.iam.gserviceaccount.com",
+              "BIGQUERY_DATASET": "example_dataset",
+              "BIGQUERY_LOCATION": "US",
+              "FIRESTORE_LOCATION": "nam5",
+              "GCP_ALLOW_BILLING": "false",
+          }
+          status, report = google_command(["check"])
+          assert (status, report["status"]) == (0, "valid"), report
+          if extra not in google_extras:
+              status, report = google_command(["auth"])
+              assert status == 3 and "google-auth is not installed" in report["error"], report
+
+          installed ={d.metadata["Name"].lower() for d in importlib.metadata.distributions()}
           third_party = installed - {"data-platform-connectors", "pip", "setuptools", "wheel"}
           required = {"data-platform-core", "dataexcept"}
           extras = {
