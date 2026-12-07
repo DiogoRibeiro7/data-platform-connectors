@@ -42,6 +42,7 @@ project, bucket or host names.
 | `postgresql` | `psycopg[binary]` 3.x | `PostgresRunStore.connect` |
 | `parquet` | `pyarrow` >=17.0.0 | `parquet.read_parquet_rows` (also re-exported by `relational.mysql.publication`) |
 | `mysql` | `PyMySQL` 1.x | the connector `relational.mysql.client.pymysql_connector` returns |
+| `mongodb` | `pymongo` 4.x | `MongoDocumentStore`, from its first connection |
 
 DataExcept is a required dependency: its exceptions (`StorageError`, `DependencyError`,
 `ServiceConnectionError`, `DatabaseConnectionError` and the others the adapters raise) are part
@@ -56,12 +57,18 @@ the connector raises the client's sanitised `MySQLError`, "connect failed: PyMyS
 installed (poetry install --extras tidb)." That message names the lab's extra; here the extra is
 `mysql`. Both are kept unchanged so that the lab's behaviour does not change.
 
-The provider settings modules, `vector`, the `providers` modules and `relational.mysql.types`
-need no extra: they import the standard library and core only, validate configuration without
-opening a connection, and never load a driver. `relational.mysql.publication` needs none to plan,
-verify or publish through a client: PyMySQL is loaded only when its connector connects, and
-pyarrow only when Parquet is read. The drivers the settings serve (pymongo, DuckDB, the Google
-client libraries) arrive as extras with the adapters that need them.
+The MongoDB store keeps the lab's own error too: without PyMongo, `MongoDocumentStore` raises
+its sanitised `MongoStoreError` (a `RuntimeError`, not a `DependencyError`) when it first needs
+the driver, "connect failed: PyMongo is not installed (poetry install --extras mongodb)."
+
+The provider settings modules, `vector`, the `providers` modules, `relational.mysql.types` and
+`document.publication` need no extra: they import the standard library and core only, validate
+configuration without opening a connection, and never load a driver. Neither does the Atlas
+Administration API client (`document.mongodb.atlas`), which speaks HTTPS through `urllib`.
+`relational.mysql.publication` needs none to plan, verify or publish through a client: PyMySQL
+is loaded only when its connector connects, and pyarrow only when Parquet is read. The drivers
+the settings serve (DuckDB, the Google client libraries) arrive as extras with the adapters
+that need them.
 
 ## Modules
 
@@ -80,6 +87,9 @@ client libraries) arrive as extras with the adapters that need them.
 | `data_platform_connectors.relational.postgresql.neon` | `neon_connection_urls`: the PostgreSQL URLs (`DATABASE_URL_UNPOOLED`, `DATABASE_URL`) from an explicit Neon-generated dotenv file, with errors that never echo a value |
 | `data_platform_connectors.relational.postgresql.run_metadata` | `PostgresRunStore`, core's `RunStore` in PostgreSQL: upserts run snapshots (warnings, errors and extra as JSONB), reads one run or the most recent, and claims a run with a session advisory lock; `connect` needs the `postgresql` extra |
 | `data_platform_connectors.document.mongodb.settings` | MongoDB settings: the connection string built at runtime from canonical parts (or a literal or legacy URI that must agree with them), `client_options()` for `pymongo.MongoClient`, and the Atlas Administration API service account |
+| `data_platform_connectors.document.publication` | store-independent publication of one pinned table: `DocumentPlan` (the content-addressed collection `<name>__<Parquet SHA-256[:12]>`, documents built by core's `DocumentContract`, a canonical content hash), `publish` (idempotent upserts, verified through a separate reader, then recorded in the `dpl_publications` ledger, or reused), `verify`, the `DocumentSink` protocol, and `LEDGER` and `Document` for other document stores |
+| `data_platform_connectors.document.mongodb.store` | `MongoDocumentStore`, a `DocumentSink` over one MongoDB database through PyMongo (`mongodb` extra, loaded on first use): `$jsonSchema` validators, unordered bulk upserts, the ledger, server facts and read-only inspection; every driver error becomes a `MongoStoreError` with a fixed category and the server's numeric code only |
+| `data_platform_connectors.document.mongodb.atlas` | `AtlasApi`, a minimal Atlas Administration API client (service-account token, cluster tier, access-list counts, one temporary, self-expiring access entry), `parse_cluster`, `runner_address` and `require_free_tier`; its errors carry the HTTP status and Atlas's `errorCode` only |
 | `data_platform_connectors.analytical.motherduck.settings` | MotherDuck settings: token-only authentication passed in the DuckDB `config` mapping (never in a URI), `md:` URIs with SaaS mode, the target database and schema, and the token's expiry read locally |
 | `data_platform_connectors.google.settings` | Google Cloud identifiers and policy (never credentials): the project, BigQuery (dataset, location, mode, byte ceiling), Firestore, Workload Identity Federation, inactive future services, and credential-like names in `.env.gcp` |
 | `data_platform_connectors.parquet` | `read_parquet_rows`: every row of one Parquet file in the column order of a table contract, refusing other column names, another row count and non-finite numbers with core's `PublicationError`; needs the `parquet` extra |
@@ -179,7 +189,7 @@ Poetry:
 ```toml
 [tool.poetry.dependencies]
 data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.1.0" }
-# or, with drivers as extras (any of s3, kafka, postgresql, parquet, mysql):
+# or, with drivers as extras (any of s3, kafka, postgresql, parquet, mysql, mongodb):
 # data-platform-connectors = { git = "https://github.com/DiogoRibeiro7/data-platform-connectors.git", tag = "v0.1.0", extras = ["s3"] }
 ```
 
@@ -200,13 +210,16 @@ a re-export
 ([ADR 0004](https://github.com/DiogoRibeiro7/data-platform-lab/blob/main/docs/architecture/adr/0004-compatibility-layer.md)).
 Module globals that the lab's tests patch, such as `object_storage.s3.import_module`,
 `streaming.kafka.import_module`, `relational.postgresql.run_metadata.import_module`,
-`relational.mysql.client.import_module` and `parquet.import_module`, are kept, and so is every
-error message. The one intended behaviour change is the TiDB default database
+`relational.mysql.client.import_module`, `parquet.import_module`,
+`document.mongodb.store.import_module` and `document.mongodb.atlas.urlopen`, are kept, and so
+is every error message. The one intended behaviour change is the TiDB default database
 ([above](#tidb-has-no-default-database)). The storage contract is re-exported from core rather
 than copied, so `data_platform_connectors.object_storage.local.StorageKeyError` *is*
 `data_platform_core.storage.store.StorageKeyError`; the broker and run-store adapters use core's
-`BrokerMessage` and `RunMetadata` directly, and the MySQL publication and the Parquet reader
-core's table contract (`data_platform_core.tables`), so their `PublicationError` *is* core's.
+`BrokerMessage` and `RunMetadata` directly, and the MySQL publication, the Parquet reader and
+document publication core's table contract (`data_platform_core.tables`), so their
+`PublicationError` *is* core's; document publication also uses core's `DocumentContract`
+(`data_platform_core.documents.contracts`).
 
 Object keys, on-disk paths and temporary file names, `S3Storage.to_dict()` (embedded in hashed
 job files), the role and provider-settings descriptions and errors, the MongoDB and MotherDuck
@@ -220,6 +233,14 @@ hashes and receipts, and the rows `read_parquet_rows` returns:
 [`tests/test_lab_compatibility.py`](tests/test_lab_compatibility.py) freezes values computed by
 running the lab's own code at the source commit. As with core, logger names and the `__module__`
 of classes now start with `data_platform_connectors`.
+
+Document publication's collection names, document identifiers, content hashes and
+`dpl_publications` ledger entries, every call `MongoDocumentStore` makes on PyMongo (client
+arguments, filters, replacement documents, validators and options) and every request
+`AtlasApi` sends (method, URL, headers, body and timeout) are the lab's bytes too, with every
+outcome and error message:
+[`tests/test_lab_compatibility_documents.py`](tests/test_lab_compatibility_documents.py)
+freezes them the same way.
 
 The provider registry's `provider`, `providers_for` and `assess` are the lab's, unchanged; they
 read the registry instead of a module-level dictionary. With the same providers registered, the
@@ -236,6 +257,11 @@ all `data-platform-lab`, and are kept unchanged. Two messages name lab commands 
 the same reason: the missing-PyMySQL error above, and the publication's refusal when every
 attempt name holds an incomplete table, which asks an administrator to remove the orphans
 "(tidb cleanup)".
+
+The comment on the Atlas access-list entry that `AtlasApi.grant` adds,
+`data-platform-lab CI runner (temporary)`, is kept unchanged too: it labels the temporary
+entries the lab's CI adds, and keeps the request the lab's bytes. It is the module global
+`document.mongodb.atlas.COMMENT`, read on every call, so a deployment can set its own.
 
 ## Development
 
@@ -257,7 +283,12 @@ connects, PyMySQL building a deferred (unconnected) connection from every argume
 connector passes, and pyarrow writing the Parquet files the row reader reads. CI runs the checks
 on Python 3.11 to 3.14 on Linux and on Windows at both ends of that range, builds the wheel and
 sdist, and imports every module from the wheel in a clean environment, once without extras and
-once with each of `s3`, `kafka`, `postgresql`, `parquet` and `mysql`.
+once with each of `s3`, `kafka`, `postgresql`, `parquet`, `mysql` and `mongodb`.
+
+The MongoDB store is tested against an in-memory stand-in for PyMongo, and the Atlas client
+against a recording transport. With the `mongodb` extra installed, PyMongo is checked offline
+as well: it accepts the store's client arguments without connecting, and the store's error
+categories cover its own error classes.
 
 ## Licence
 

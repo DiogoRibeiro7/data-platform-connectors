@@ -28,6 +28,7 @@ OPTIONAL_IMPORTS = {
     "psycopg": frozenset({f"{PACKAGE}.relational.postgresql.run_metadata"}),
     "pyarrow": frozenset({f"{PACKAGE}.parquet"}),
     "pymysql": frozenset({f"{PACKAGE}.relational.mysql.client"}),
+    "pymongo": frozenset({f"{PACKAGE}.document.mongodb.store"}),
 }
 """Third-party top-level packages allowed only in the named modules (optional extras)."""
 REFUSED = (
@@ -42,6 +43,7 @@ NO_EXTRA = (
     f"{PACKAGE}.relational.tidb.settings",
     f"{PACKAGE}.relational.postgresql.neon",
     f"{PACKAGE}.document.mongodb.settings",
+    f"{PACKAGE}.document.publication",
     f"{PACKAGE}.analytical.motherduck.settings",
     f"{PACKAGE}.google.settings",
     f"{PACKAGE}.relational.mysql.types",
@@ -122,6 +124,8 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.relational.tidb",
         f"{PACKAGE}.document",
         f"{PACKAGE}.document.mongodb",
+        f"{PACKAGE}.document.mongodb.store",
+        f"{PACKAGE}.document.mongodb.atlas",
         f"{PACKAGE}.analytical",
         f"{PACKAGE}.analytical.motherduck",
         f"{PACKAGE}.google",
@@ -179,6 +183,23 @@ def test_the_scan_sees_the_dynamic_pyarrow_and_pymysql_imports(
 def test_the_mysql_publication_imports_no_driver() -> None:
     """It reaches PyMySQL through the client and pyarrow through ``parquet``, never directly."""
     source = (SOURCE_ROOT / "relational" / "mysql" / "publication.py").read_text(encoding="utf-8")
+    tops = {name.split(".", 1)[0] for _, name in _imported_names(ast.parse(source))}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
+
+
+def test_the_scan_sees_the_dynamic_pymongo_import() -> None:
+    source = (SOURCE_ROOT / "document" / "mongodb" / "store.py").read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    assert {
+        "pymongo",
+        f"{PACKAGE}.document.mongodb.settings",
+        f"{PACKAGE}.document.publication",
+    } <= names
+
+
+def test_the_atlas_client_imports_no_driver() -> None:
+    """It speaks HTTP through ``urllib``: no client library, so it needs no extra either."""
+    source = (SOURCE_ROOT / "document" / "mongodb" / "atlas.py").read_text(encoding="utf-8")
     tops = {name.split(".", 1)[0] for _, name in _imported_names(ast.parse(source))}
     assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
 
@@ -252,6 +273,12 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
         ),
         ("import pyarrow.parquet\n", f"{PACKAGE}.relational.mysql.types"),
         ("import pyarrow\n", f"{PACKAGE}.object_storage.s3"),
+        ("import pymongo\n", f"{PACKAGE}.document.mongodb.atlas"),
+        ("from pymongo import ReplaceOne\n", f"{PACKAGE}.document.publication"),
+        ("from pymongo import MongoClient\n", f"{PACKAGE}.document.mongodb"),
+        ("import importlib\nimportlib.import_module('pymongo')\n", f"{PACKAGE}.document"),
+        ("import requests\n", f"{PACKAGE}.document.mongodb.atlas"),
+        ("import bson\n", f"{PACKAGE}.document.mongodb.store"),
     ],
 )
 def test_the_check_refuses_drivers_outside_their_extra_and_relative_imports(
@@ -282,6 +309,7 @@ def test_the_check_allows_the_standard_library_core_dataexcept_and_the_declared_
         ("psycopg", f"{PACKAGE}.relational.postgresql.run_metadata"),
         ("pyarrow.parquet", f"{PACKAGE}.parquet"),
         ("pymysql", f"{PACKAGE}.relational.mysql.client"),
+        ("pymongo", f"{PACKAGE}.document.mongodb.store"),
     ],
 )
 def test_the_check_allows_each_driver_in_its_own_module(driver: str, module: str) -> None:

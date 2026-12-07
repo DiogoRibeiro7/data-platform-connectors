@@ -9,6 +9,7 @@ import pkgutil
 import subprocess
 import sys
 import textwrap
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -19,12 +20,17 @@ from data_platform_core import tables as core_tables
 from data_platform_core.broker import store as core_broker
 from data_platform_core.config import extensions as core_extensions
 from data_platform_core.config import providers as core_providers
+from data_platform_core.documents import contracts as core_contracts
 from data_platform_core.metadata import store as core_metadata
 from data_platform_core.storage import store as core_store
 from dataexcept import DatabaseConnectionError, DependencyError
 
 import data_platform_connectors
 from data_platform_connectors import parquet
+from data_platform_connectors.document import publication
+from data_platform_connectors.document.mongodb import atlas as mongodb_atlas
+from data_platform_connectors.document.mongodb import settings as mongodb_settings
+from data_platform_connectors.document.mongodb import store as mongodb_store
 from data_platform_connectors.object_storage import local, s3
 from data_platform_connectors.object_storage.selection import S3Storage
 from data_platform_connectors.providers import documented
@@ -68,6 +74,9 @@ TIDB_READER = {
     "TIDB_READER_USER": "Ab12Cd34Ef56Gh7.dpl_reader",
     "TIDB_READER_PASSWORD": "ReaderSecret1",
 }
+MISSING_PYMONGO = "connect failed: PyMongo is not installed (poetry install --extras mongodb)."
+"""The lab's message and error type, unchanged: a sanitised ``MongoStoreError``."""
+LOCAL_MONGODB = {"MONGODB_URI": "mongodb://localhost:27017/", "MONGODB_DATABASE": "example_db"}
 
 
 def _run(script: str) -> subprocess.CompletedProcess[str]:
@@ -112,6 +121,13 @@ def test_the_distribution_offers_the_parquet_and_mysql_extras() -> None:
     assert pyarrow == ['pyarrow (>=17.0.0) ; extra == "parquet"']
     pymysql = [item for item in requirements if item.lower().startswith("pymysql")]
     assert pymysql == ['pymysql (>=1.1,<2.0) ; extra == "mysql"']
+
+
+def test_the_distribution_offers_the_mongodb_extra() -> None:
+    """The lab's constraint: PyMongo 4.x."""
+    requirements = importlib.metadata.requires("data-platform-connectors") or []
+    pymongo = [item for item in requirements if item.lower().startswith("pymongo")]
+    assert pymongo == ['pymongo (>=4.10,<5.0) ; extra == "mongodb"']
 
 
 @pytest.mark.parametrize("name", MODULES)
@@ -264,6 +280,33 @@ def test_every_module_imports_without_the_mysql_or_parquet_extra(
     assert result.returncode == 0, result.stderr
 
 
+def test_every_module_imports_without_the_mongodb_extra() -> None:
+    """Without PyMongo every module imports, and the store names it when it first connects.
+
+    As in data-platform-lab, the error is the store's sanitised ``MongoStoreError``, not a
+    ``DependencyError``.
+    """
+    result = _run(
+        f"""
+        import importlib, sys
+        sys.modules["pymongo"] = None  # as if the mongodb extra were not installed
+        for name in sys.argv[1:]:
+            importlib.import_module(name)
+        from data_platform_connectors.document.mongodb.settings import resolve_mongodb
+        from data_platform_connectors.document.mongodb.store import MongoDocumentStore
+        from data_platform_connectors.document.mongodb.store import MongoStoreError
+        store = MongoDocumentStore(resolve_mongodb(environ={LOCAL_MONGODB!r}))
+        try:
+            store.ping()
+        except MongoStoreError as error:
+            assert str(error) == {MISSING_PYMONGO!r}, str(error)
+        else:
+            raise AssertionError("connected without the mongodb extra")
+        """
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_missing_pymysql_is_the_lab_s_mysql_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """Not a DependencyError: the lab raises a sanitised MySQLError, with no cause, and so do we."""
     monkeypatch.setitem(sys.modules, "pymysql", None)
@@ -295,6 +338,17 @@ def test_missing_psycopg_is_a_dependency_error(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(DependencyError, match=MISSING_PSYCOPG) as error:
         run_metadata.PostgresRunStore.connect("postgresql://localhost/example")
     assert isinstance(error.value.__cause__, ModuleNotFoundError)
+
+
+def test_missing_pymongo_is_a_sanitised_store_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pymongo", None)
+    settings = mongodb_settings.resolve_mongodb(environ=LOCAL_MONGODB)
+    with pytest.raises(mongodb_store.MongoStoreError) as error:
+        mongodb_store.MongoDocumentStore(settings).ping()
+    assert str(error.value) == MISSING_PYMONGO
+    assert error.value.__cause__ is None and error.value.__suppress_context__
+    with pytest.raises(mongodb_store.MongoStoreError, match="PyMongo is not installed"):
+        mongodb_store.load_driver()
 
 
 def test_the_kafka_extra_provides_what_the_broker_uses() -> None:
@@ -343,6 +397,37 @@ def test_the_parquet_extra_reads_a_file_written_by_pyarrow(tmp_path: Path) -> No
     pq.write_table(pa.table({"a": [1, 2], "b": ["x", None]}), path)
     rows = parquet.read_parquet_rows(path, [("a", "BIGINT"), ("b", "VARCHAR")], 2)
     assert rows == ((1, "x"), (2, None))
+
+
+def test_the_mongodb_extra_provides_what_the_store_uses() -> None:
+    """PyMongo accepts the client arguments the store passes (offline: ``connect=False``), and
+    the store's categories cover PyMongo's own error classes."""
+    pymongo = pytest.importorskip("pymongo")
+    errors = pytest.importorskip("pymongo.errors")
+    settings = mongodb_settings.resolve_mongodb(environ=LOCAL_MONGODB)
+    offline = SimpleNamespace(
+        MongoClient=partial(pymongo.MongoClient, connect=False), ReplaceOne=pymongo.ReplaceOne
+    )
+    with mongodb_store.MongoDocumentStore(settings, driver=offline) as store:
+        client = store.client
+        assert isinstance(client, pymongo.MongoClient)
+        assert client.options.pool_options.max_pool_size == 10
+        assert client.options.pool_options.metadata["application"] == {"name": "data-platform-lab"}
+        assert client.write_concern.document == {"w": "majority"}
+        assert client.options.retry_writes and client.options.retry_reads
+        assert store.database.name == "example_db"
+    sanitise = mongodb_store.sanitise
+    failure = errors.OperationFailure("bad auth : authentication failed", code=8000)
+    assert sanitise("ping", failure).category.startswith("authentication failed")
+    bulk = errors.BulkWriteError({"writeErrors": [{"index": 0, "code": 121, "errmsg": "x"}]})
+    assert sanitise("bulk upsert", bulk).code == 121
+    duplicate = sanitise("record acceptance", errors.DuplicateKeyError("E11000", code=11000))
+    assert duplicate.category == "duplicate key"
+    for unreachable in (errors.ServerSelectionTimeoutError, errors.NetworkTimeout):
+        assert sanitise("ping", unreachable("x")).category.startswith("no server reachable")
+    for rejected in (errors.ConfigurationError, errors.InvalidURI):
+        category = sanitise("connect", rejected("x")).category
+        assert category == "the connection settings were rejected by the driver"
 
 
 @pytest.mark.parametrize(
@@ -402,3 +487,13 @@ def test_the_publication_contract_is_core_s() -> None:
     assert vars(parquet)["Row"] is core_tables.Row
     assert mysql_publication.read_parquet_rows is parquet.read_parquet_rows
     assert issubclass(mysql_client.MySQLError, RuntimeError)
+
+
+def test_the_document_contract_and_table_are_core_s() -> None:
+    """Publication uses core's contract, table and error, not copies; the store its ledger."""
+    assert vars(publication)["DocumentContract"] is core_contracts.DocumentContract
+    for name in ("PublicationError", "SourceTable", "canonical_sha256"):
+        assert vars(publication)[name] is getattr(core_tables, name), name
+    assert vars(mongodb_store)["LEDGER"] == publication.LEDGER == "dpl_publications"
+    assert vars(mongodb_store)["MongoSettings"] is mongodb_settings.MongoSettings
+    assert vars(mongodb_atlas)["AtlasApiSettings"] is mongodb_settings.AtlasApiSettings
