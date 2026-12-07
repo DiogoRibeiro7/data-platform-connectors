@@ -34,6 +34,15 @@ REFUSED = (
     "data_platform",
 )
 """Packages that must never be imported: the lab, the higher layers, the deployment repo."""
+NO_EXTRA = (
+    f"{PACKAGE}.relational.tidb.settings",
+    f"{PACKAGE}.relational.postgresql.neon",
+    f"{PACKAGE}.document.mongodb.settings",
+    f"{PACKAGE}.analytical.motherduck.settings",
+    f"{PACKAGE}.google.settings",
+    f"{PACKAGE}.vector",
+)
+"""Settings and helper modules that need no extra: the standard library and core only."""
 
 
 def _module_name(path: Path) -> str:
@@ -100,6 +109,15 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.object_storage.roles",
         f"{PACKAGE}.object_storage.s3",
         f"{PACKAGE}.object_storage.selection",
+        f"{PACKAGE}.relational",
+        f"{PACKAGE}.relational.postgresql",
+        f"{PACKAGE}.relational.tidb",
+        f"{PACKAGE}.document",
+        f"{PACKAGE}.document.mongodb",
+        f"{PACKAGE}.analytical",
+        f"{PACKAGE}.analytical.motherduck",
+        f"{PACKAGE}.google",
+        *NO_EXTRA,
     } <= modules
 
 
@@ -113,6 +131,15 @@ def test_the_scan_sees_the_dynamic_boto3_import() -> None:
 def test_module_imports_only_what_its_layer_allows(path: Path) -> None:
     source = path.read_text(encoding="utf-8")
     assert violations(source, _module_name(path)) == []
+
+
+@pytest.mark.parametrize("module", NO_EXTRA)
+def test_settings_and_vector_modules_need_no_extra(module: str) -> None:
+    """They import the standard library and core only, so no driver is ever needed for them."""
+    path = SOURCE_ROOT.joinpath(*module.split(".")[1:]).with_suffix(".py")
+    names = {name for _, name in _imported_names(ast.parse(path.read_text(encoding="utf-8")))}
+    tops = {name.split(".", 1)[0] for name in names}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core"}, sorted(names)
 
 
 @pytest.mark.parametrize("package", REFUSED)
@@ -134,6 +161,12 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
         ("from pymongo import MongoClient\n", f"{PACKAGE}.object_storage.s3"),
         ("from google.cloud import storage\n", f"{PACKAGE}.object_storage.s3"),
         ("def f():\n    import psycopg\n", f"{PACKAGE}.object_storage.selection"),
+        ("import pymysql\n", f"{PACKAGE}.relational.tidb.settings"),
+        ("def f():\n    import psycopg\n", f"{PACKAGE}.relational.postgresql.neon"),
+        ("from pymongo import MongoClient\n", f"{PACKAGE}.document.mongodb.settings"),
+        ("import duckdb\n", f"{PACKAGE}.analytical.motherduck.settings"),
+        ("from google.auth import default\n", f"{PACKAGE}.google.settings"),
+        ("import numpy\n", f"{PACKAGE}.vector"),
         ("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import pyarrow\n", PACKAGE),
         ("__import__(name)\n", PACKAGE),
         ("from . import local\n", f"{PACKAGE}.object_storage"),
