@@ -25,9 +25,10 @@ driver.
   (``document.mongodb.capabilities``) and the quota figures (``document.mongodb.quota``);
 * :mod:`~data_platform_connectors.analytical` - MotherDuck settings
   (``analytical.motherduck.settings``), the analytical engine over local DuckDB and MotherDuck
-  (``analytical.engine``, ``duckdb`` extra), and the MotherDuck account check and reconciled
+  (``analytical.engine``, ``duckdb`` extra), the MotherDuck account check and reconciled
   table publication (``analytical.motherduck.account`` and ``.publication``, ``motherduck``
-  extra for the Arrow tables);
+  extra for the Arrow tables), and the MotherDuck capability probes and quota figures
+  (``analytical.motherduck.capabilities`` and ``.quota``);
 * :mod:`~data_platform_connectors.google` - Google Cloud project, BigQuery, Firestore and
   federation settings (``google.settings``);
 * :mod:`~data_platform_connectors.parquet` - the contract-checked Parquet row reader
