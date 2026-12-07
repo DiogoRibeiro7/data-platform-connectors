@@ -137,14 +137,19 @@ jobs:
           for name in names:
               importlib.import_module(name)
           loaded = {name.split(".")[0] for name in sys.modules}
-          drivers = {"boto3", "botocore", "confluent_kafka", "psycopg", "psycopg_binary"}
+          drivers = {
+              "boto3", "botocore", "confluent_kafka", "psycopg", "psycopg_binary", "pyarrow", "pymysql"
+          }
           assert not loaded & drivers, "a module imported a driver eagerly"
 
           from dataexcept import DatabaseConnectionError, DependencyError
 
+          from data_platform_connectors import parquet
           from data_platform_connectors.object_storage.s3 import S3BlobStore
           from data_platform_connectors.object_storage.selection import S3Storage
+          from data_platform_connectors.relational.mysql import client as mysql_client
           from data_platform_connectors.relational.postgresql.run_metadata import PostgresRunStore
+          from data_platform_connectors.relational.tidb.settings import TidbRole, resolve_tidb
           from data_platform_connectors.streaming.kafka import KafkaEventBroker
 
 
@@ -208,6 +213,61 @@ jobs:
                   "psycopg is required for PostgreSQL metadata storage",
               )
 
+          if extra == "parquet":
+              # pyarrow writes a file that the row reader reads back, in contract order.
+              import pathlib
+              import tempfile
+
+              import pyarrow
+              import pyarrow.parquet
+
+              with tempfile.TemporaryDirectory() as directory:
+                  path = pathlib.Path(directory) / "rows.parquet"
+                  pyarrow.parquet.write_table(pyarrow.table({"a": [1], "b": ["x"]}), path)
+                  rows = parquet.read_parquet_rows(path, [("a", "BIGINT"), ("b", "VARCHAR")], 1)
+              assert rows == ((1, "x"),), rows
+          else:
+              # As in data-platform-lab, the import error itself: not a DependencyError.
+              assert importlib.util.find_spec("pyarrow") is None
+              try:
+                  parquet.read_parquet_rows("missing.parquet", [("a", "BIGINT")], 0)
+              except ModuleNotFoundError as error:
+                  assert "No module named 'pyarrow" in str(error), str(error)
+              else:
+                  raise SystemExit("read Parquet without the parquet extra")
+
+          tidb_reader = resolve_tidb(
+              TidbRole.READER,
+              environ={
+                  "TIDB_HOST": "gateway01.example-region-1.prod.aws.tidbcloud.com",
+                  "TIDB_DATABASE": "example_db",
+                  "TIDB_READER_USER": "Ab12Cd34Ef56Gh7.dpl_reader",
+                  "TIDB_READER_PASSWORD": "example-password",
+              },
+          )
+          if extra == "mysql":
+              # Real PyMySQL accepts every argument the connector passes; deferred, no network.
+              import types
+
+              import pymysql
+
+              def deferred(**kwargs):
+                  return pymysql.connect(**kwargs, defer_connect=True)
+
+              mysql_client.import_module = lambda name: types.SimpleNamespace(connect=deferred)
+              connection = mysql_client.pymysql_connector(tidb_reader)()
+              assert not connection.open and connection.db == "example_db", connection.db
+              assert connection.ctx.check_hostname
+          else:
+              # As in data-platform-lab, a sanitised MySQLError: not a DependencyError.
+              assert importlib.util.find_spec("pymysql") is None
+              try:
+                  mysql_client.pymysql_connector(tidb_reader)()
+              except mysql_client.MySQLError as error:
+                  assert "PyMySQL is not installed" in str(error), str(error)
+              else:
+                  raise SystemExit("connected without the mysql extra")
+
           installed = {d.metadata["Name"].lower() for d in importlib.metadata.distributions()}
           third_party = installed - {"data-platform-connectors", "pip", "setuptools", "wheel"}
           required = {"data-platform-core", "dataexcept"}
@@ -215,6 +275,8 @@ jobs:
               "s3": {"boto3", "botocore"},
               "kafka": {"confluent-kafka"},
               "postgresql": {"psycopg", "psycopg-binary"},
+              "parquet": {"pyarrow"},
+              "mysql": {"pymysql"},
           }
           if extra == "plain":
               assert third_party == required, f"unexpected distributions: {sorted(third_party)}"
@@ -252,6 +314,20 @@ jobs:
           "$RUNNER_TEMP/postgresql/bin/python" -m pip install --quiet "$(ls dist/*.whl)[postgresql]"
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/postgresql/bin/python" -I import_check.py postgresql
+
+      - name: Install the wheel with the parquet extra and import every module
+        run: |
+          python -m venv "$RUNNER_TEMP/parquet"
+          "$RUNNER_TEMP/parquet/bin/python" -m pip install --quiet "$(ls dist/*.whl)[parquet]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/parquet/bin/python" -I import_check.py parquet
+
+      - name: Install the wheel with the mysql extra and import every module
+        run: |
+          python -m venv "$RUNNER_TEMP/mysql"
+          "$RUNNER_TEMP/mysql/bin/python" -m pip install --quiet "$(ls dist/*.whl)[mysql]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/mysql/bin/python" -I import_check.py mysql
 
       - name: Upload the distributions
         if: matrix.python-version == '3.11'

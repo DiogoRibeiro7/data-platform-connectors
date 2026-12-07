@@ -15,6 +15,7 @@ from typing import Any, cast
 
 import pytest
 from data_platform_core import observability as core_observability
+from data_platform_core import tables as core_tables
 from data_platform_core.broker import store as core_broker
 from data_platform_core.config import extensions as core_extensions
 from data_platform_core.config import providers as core_providers
@@ -23,11 +24,15 @@ from data_platform_core.storage import store as core_store
 from dataexcept import DatabaseConnectionError, DependencyError
 
 import data_platform_connectors
+from data_platform_connectors import parquet
 from data_platform_connectors.object_storage import local, s3
 from data_platform_connectors.object_storage.selection import S3Storage
 from data_platform_connectors.providers import documented
 from data_platform_connectors.providers import registry as provider_registry
+from data_platform_connectors.relational.mysql import client as mysql_client
+from data_platform_connectors.relational.mysql import publication as mysql_publication
 from data_platform_connectors.relational.postgresql import run_metadata
+from data_platform_connectors.relational.tidb import settings as tidb
 from data_platform_connectors.streaming import kafka
 
 MODULES = sorted(
@@ -54,6 +59,15 @@ DRIVERS = (
 """Drivers and SDKs that connectors use, or are planned to use, only as optional extras."""
 MISSING_CONFLUENT_KAFKA = "confluent-kafka is required for Kafka broker support"
 MISSING_PSYCOPG = "psycopg is required for PostgreSQL metadata storage"
+MISSING_PYMYSQL = "connect failed: PyMySQL is not installed (poetry install --extras tidb)."
+"""The lab's message, unchanged: it names the lab's extra (here the extra is ``mysql``)."""
+MISSING_PYARROW = "No module named 'pyarrow"
+TIDB_READER = {
+    "TIDB_HOST": "gateway01.example-region-1.prod.aws.tidbcloud.com",
+    "TIDB_DATABASE": "example_db",
+    "TIDB_READER_USER": "Ab12Cd34Ef56Gh7.dpl_reader",
+    "TIDB_READER_PASSWORD": "ReaderSecret1",
+}
 
 
 def _run(script: str) -> subprocess.CompletedProcess[str]:
@@ -89,6 +103,15 @@ def test_the_distribution_offers_the_kafka_and_postgresql_extras() -> None:
     assert kafka_extra == ['confluent-kafka (==2.15.0) ; extra == "kafka"']
     postgresql = [item for item in requirements if item.startswith("psycopg")]
     assert postgresql == ['psycopg[binary] (>=3.2,<4.0) ; extra == "postgresql"']
+
+
+def test_the_distribution_offers_the_parquet_and_mysql_extras() -> None:
+    """The lab's constraints: pyarrow as pyiceberg's pyarrow extra requires it, PyMySQL 1.x."""
+    requirements = importlib.metadata.requires("data-platform-connectors") or []
+    pyarrow = [item for item in requirements if item.startswith("pyarrow")]
+    assert pyarrow == ['pyarrow (>=17.0.0) ; extra == "parquet"']
+    pymysql = [item for item in requirements if item.lower().startswith("pymysql")]
+    assert pymysql == ['pymysql (>=1.1,<2.0) ; extra == "mysql"']
 
 
 @pytest.mark.parametrize("name", MODULES)
@@ -196,6 +219,70 @@ def test_every_module_imports_without_the_kafka_or_postgresql_extra(
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(
+    ("extra", "driver", "build", "error", "message"),
+    [
+        (
+            "mysql",
+            "pymysql",
+            "pymysql_connector(resolve_tidb(TidbRole.READER, environ=environ))()",
+            "MySQLError",
+            MISSING_PYMYSQL,
+        ),
+        (
+            "parquet",
+            "pyarrow",
+            'read_parquet_rows(Path("missing.parquet"), [("a", "BIGINT")], 0)',
+            "ModuleNotFoundError",
+            MISSING_PYARROW,
+        ),
+    ],
+)
+def test_every_module_imports_without_the_mysql_or_parquet_extra(
+    extra: str, driver: str, build: str, error: str, message: str
+) -> None:
+    """Without the driver every module imports; the adapter fails as the lab's does."""
+    result = _run(
+        f"""
+        import importlib, sys
+        from pathlib import Path
+        sys.modules[{driver!r}] = None  # as if the {extra} extra were not installed
+        for name in sys.argv[1:]:
+            importlib.import_module(name)
+        from data_platform_connectors.parquet import read_parquet_rows
+        from data_platform_connectors.relational.mysql.client import MySQLError, pymysql_connector
+        from data_platform_connectors.relational.tidb.settings import TidbRole, resolve_tidb
+        environ = {TIDB_READER!r}
+        try:
+            {build}
+        except {error} as error:
+            assert {message!r} in str(error), str(error)
+        else:
+            raise AssertionError("ran without the {extra} extra")
+        """
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_missing_pymysql_is_the_lab_s_mysql_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not a DependencyError: the lab raises a sanitised MySQLError, with no cause, and so do we."""
+    monkeypatch.setitem(sys.modules, "pymysql", None)
+    settings = tidb.resolve_tidb(tidb.TidbRole.READER, environ=TIDB_READER)
+    with pytest.raises(mysql_client.MySQLError) as error:
+        mysql_client.pymysql_connector(settings)()
+    assert str(error.value) == MISSING_PYMYSQL
+    assert error.value.__cause__ is None and error.value.__suppress_context__
+
+
+def test_missing_pyarrow_is_the_lab_s_module_not_found_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Not a DependencyError: the lab lets the import error through, and so do we."""
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", None)
+    with pytest.raises(ModuleNotFoundError):
+        parquet.read_parquet_rows(tmp_path / "missing.parquet", [("a", "BIGINT")], 0)
+
+
 def test_missing_confluent_kafka_is_a_dependency_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "confluent_kafka", None)
     with pytest.raises(DependencyError, match=MISSING_CONFLUENT_KAFKA) as error:
@@ -226,6 +313,36 @@ def test_the_postgresql_extra_provides_psycopg_with_its_binary_build() -> None:
     with pytest.raises(DatabaseConnectionError, match="PostgreSQL connection failed") as error:
         run_metadata.PostgresRunStore.connect("not-a-dsn")
     assert isinstance(error.value.__cause__, psycopg.ProgrammingError)
+
+
+def test_the_mysql_extra_accepts_every_connect_argument(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real PyMySQL builds a connection from the connector's arguments, deferred: no network."""
+    pymysql = pytest.importorskip("pymysql")
+    built: list[Any] = []
+
+    def connect(**kwargs: Any) -> Any:
+        built.append(pymysql.connect(**kwargs, defer_connect=True))
+        return built[-1]
+
+    monkeypatch.setattr(
+        mysql_client, "import_module", lambda name: SimpleNamespace(connect=connect)
+    )
+    settings = tidb.resolve_tidb(tidb.TidbRole.READER, environ=TIDB_READER)
+    connection: Any = mysql_client.pymysql_connector(settings)()
+    assert connection is built[0] and not connection.open
+    assert (connection.host, connection.port, connection.db) == (settings.host, 4000, "example_db")
+    assert connection.ssl and connection.ctx.check_hostname
+    assert connection.autocommit_mode is False and connection.charset == "utf8mb4"
+    assert connection._connect_attrs["program_name"] == "data-platform-lab"
+
+
+def test_the_parquet_extra_reads_a_file_written_by_pyarrow(tmp_path: Path) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path / "rows.parquet"
+    pq.write_table(pa.table({"a": [1, 2], "b": ["x", None]}), path)
+    rows = parquet.read_parquet_rows(path, [("a", "BIGINT"), ("b", "VARCHAR")], 2)
+    assert rows == ((1, "x"), (2, None))
 
 
 @pytest.mark.parametrize(
@@ -275,3 +392,13 @@ def test_the_provider_model_and_extension_point_are_core_s() -> None:
     assert all(type(item) is core_providers.Provider for item in documented.PROFILES.values())
     for item in documented.PROFILES.values():
         assert all(type(quota) is core_providers.Quota for quota in item.quotas)
+
+
+def test_the_publication_contract_is_core_s() -> None:
+    """The table contract is core's: the MySQL publication and the row reader re-export it."""
+    for name in ("PublicationError", "SourceTable", "canonical_sha256"):
+        assert getattr(mysql_publication, name) is getattr(core_tables, name)
+    assert vars(parquet)["PublicationError"] is core_tables.PublicationError
+    assert vars(parquet)["Row"] is core_tables.Row
+    assert mysql_publication.read_parquet_rows is parquet.read_parquet_rows
+    assert issubclass(mysql_client.MySQLError, RuntimeError)
