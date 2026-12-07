@@ -1,0 +1,197 @@
+name: CI
+
+# Lint, type-check and test on every supported Python (Linux, and Windows at both ends of the
+# range), then build the wheel and sdist and import every module from the wheel in clean
+# environments: once without extras and once per extra. No secrets are used, and no test needs
+# credentials or network access.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Checks (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python-version: "3.11"
+          - os: windows-latest
+            python-version: "3.14"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Poetry
+        run: pipx install poetry==2.5.1
+
+      - name: Configure Poetry in-project venv
+        run: poetry config virtualenvs.in-project true
+
+      - name: Cache Poetry virtualenv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: py-venv-${{ runner.os }}-${{ matrix.python-version }}-${{ hashFiles('pyproject.toml', 'poetry.lock') }}
+          restore-keys: py-venv-${{ runner.os }}-${{ matrix.python-version }}-
+
+      - name: Install locked dependencies with every extra
+        run: |
+          poetry check --lock
+          poetry sync --all-extras --no-interaction
+          git diff --exit-code -- poetry.lock
+
+      - name: Ruff lint
+        run: poetry run ruff check .
+
+      - name: Ruff format check
+        run: poetry run ruff format --check .
+
+      - name: Mypy strict type-check
+        run: poetry run mypy src tests
+
+      - name: Tests
+        run: poetry run pytest -q
+
+  package:
+    name: Wheel install (Python ${{ matrix.python-version }})
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Poetry
+        run: pipx install poetry==2.5.1
+
+      - name: Build wheel and sdist
+        run: |
+          poetry build --no-interaction
+          ls -l dist
+          test "$(ls dist/*.whl | wc -l)" -eq 1
+          test "$(ls dist/*.tar.gz | wc -l)" -eq 1
+
+      - name: Write the import check
+        run: |
+          cat > "$RUNNER_TEMP/import_check.py" <<'PY'
+          """Import every module of the installed wheel; argv[1] is "plain" or the extra's name."""
+
+          import importlib
+          import importlib.metadata
+          import importlib.resources
+          import importlib.util
+          import pkgutil
+          import sys
+
+          import data_platform_connectors
+
+          extra = sys.argv[1]
+          location = data_platform_connectors.__file__ or ""
+          assert "site-packages" in location, f"not imported from the wheel: {location}"
+          version = importlib.metadata.version("data-platform-connectors")
+          assert version == data_platform_connectors.__version__, version
+          assert importlib.resources.files("data_platform_connectors").joinpath("py.typed").is_file()
+
+          # No module imports a driver at import time: every module imports without extras.
+          prefix = "data_platform_connectors."
+          names = sorted(
+              i.name for i in pkgutil.walk_packages(data_platform_connectors.__path__, prefix)
+          )
+          for name in names:
+              importlib.import_module(name)
+          loaded = {name.split(".")[0] for name in sys.modules}
+          assert not loaded & {"boto3", "botocore"}, "a module imported a driver eagerly"
+
+          from dataexcept import DependencyError
+
+          from data_platform_connectors.object_storage.s3 import S3BlobStore
+          from data_platform_connectors.object_storage.selection import S3Storage
+
+          if extra == "s3":
+              store = S3BlobStore.from_boto3(
+                  bucket="example-bucket",
+                  endpoint_url="http://127.0.0.1:9",
+                  region_name="auto",
+                  access_key_id="example-key",
+                  secret_access_key="example-secret",
+              )
+              assert store.bucket == "example-bucket"
+          else:
+              # The S3 client factory is the only code that needs boto3; it names it.
+              assert importlib.util.find_spec("boto3") is None
+              for factory in (
+                  lambda: S3BlobStore.from_boto3(bucket="example-bucket"),
+                  lambda: S3Storage("example-bucket").open(),
+              ):
+                  try:
+                      factory()
+                  except DependencyError as error:
+                      message = str(error)
+                      assert "boto3 is required for the S3 infrastructure adapter" in message
+                  else:
+                      raise SystemExit("the S3 client was built without the s3 extra")
+
+          installed = {d.metadata["Name"].lower() for d in importlib.metadata.distributions()}
+          third_party = installed - {"data-platform-connectors", "pip", "setuptools", "wheel"}
+          required = {"data-platform-core", "dataexcept"}
+          if extra == "plain":
+              assert third_party == required, f"unexpected distributions: {sorted(third_party)}"
+          else:
+              assert required | {"boto3", "botocore"} <= third_party, sorted(third_party)
+          print(f"{extra}: checked {len(names) + 1} modules from {location}")
+          PY
+
+      - name: Install the wheel without extras and import every module
+        run: |
+          python -m venv "$RUNNER_TEMP/plain"
+          "$RUNNER_TEMP/plain/bin/python" -m pip install --quiet "$(ls dist/*.whl)"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/plain/bin/python" -I import_check.py plain
+
+      - name: Install the wheel with the s3 extra and import every module
+        run: |
+          python -m venv "$RUNNER_TEMP/s3"
+          "$RUNNER_TEMP/s3/bin/python" -m pip install --quiet "$(ls dist/*.whl)[s3]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/s3/bin/python" -I import_check.py s3
+
+      - name: Upload the distributions
+        if: matrix.python-version == '3.11'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error

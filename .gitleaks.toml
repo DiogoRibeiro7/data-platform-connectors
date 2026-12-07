@@ -1,0 +1,5 @@
+# gitleaks configuration: the default rules. Add an exception only with a documented reason.
+title = "data-platform-connectors"
+
+[extend]
+useDefault = true
