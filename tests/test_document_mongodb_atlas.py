@@ -1,14 +1,17 @@
-"""MongoDB Atlas adapter and Administration API helpers, against an in-memory fake driver.
+"""MongoDB Atlas adapter, capability probes, quota figures and Administration API helpers,
+against an in-memory fake driver.
 
 No test connects to a real server: the store receives a fake ``pymongo``-shaped driver. The
 fake enforces ``$jsonSchema`` validators and raises driver errors whose messages contain
-secrets, so sanitisation is exercised too.
+secrets, so sanitisation is exercised too. Capability reports and quota assessments read the
+provider registry, which the tests fill with ``install_providers`` and restore afterwards.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +20,12 @@ from urllib.parse import quote_plus
 
 import pytest
 from data_platform_core.config.environment import default_root
+from data_platform_core.config.extensions import ExtensionPoint
+from data_platform_core.config.providers import Action, Basis, Capability, Evidence
 
+from data_platform_connectors import vector
+from data_platform_connectors.document.mongodb import capabilities
+from data_platform_connectors.document.mongodb import quota as mongodb_quota
 from data_platform_connectors.document.mongodb.atlas import (
     AtlasApiError,
     parse_cluster,
@@ -30,6 +38,9 @@ from data_platform_connectors.document.mongodb.store import (
     MongoStoreError,
     sanitise,
 )
+from data_platform_connectors.providers import registry as provider_registry
+from data_platform_connectors.providers.documented import MONGODB_ATLAS
+from data_platform_connectors.providers.registry import provider
 
 HOST = "example-cluster.ab12cd.mongodb.net"
 USER = "dpl_user"
@@ -283,6 +294,39 @@ def _env(tmp_path: Path, *, atlas_api: bool = True, **extra: str) -> dict[str, s
     return {"DPL_ENV_DIR": str(tmp_path)}
 
 
+def _store(tmp_path: Path, server: Server) -> MongoDocumentStore:
+    environ = _env(tmp_path)
+    settings = resolve_mongodb(environ=environ, root=default_root(environ))
+    return MongoDocumentStore(settings, driver=server.driver())
+
+
+DEPLOYED = replace(
+    MONGODB_ATLAS,
+    capabilities={
+        capability: Evidence.VERIFIED if evidence is Evidence.DOCUMENTED else evidence
+        for capability, evidence in MONGODB_ATLAS.capabilities.items()
+    },
+)
+"""A deployment's provider built from the documented profile; its probes verified everything."""
+
+
+def _register(monkeypatch: pytest.MonkeyPatch, *providers: Any) -> None:
+    """The registry holds ``providers`` only, as a deployment registers them; restored after."""
+    monkeypatch.setattr(provider_registry, "REGISTRATIONS", ExtensionPoint("test providers"))
+    monkeypatch.setattr(provider_registry, "_registered", {})
+    provider_registry.install_providers({item.provider_id: item for item in providers})
+
+
+@pytest.fixture
+def deployed(monkeypatch: pytest.MonkeyPatch) -> None:
+    _register(monkeypatch, DEPLOYED)
+
+
+@pytest.fixture
+def documented_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    _register(monkeypatch, MONGODB_ATLAS)
+
+
 # Store -------------------------------------------------------------------------------------
 
 
@@ -388,3 +432,183 @@ def test_require_free_tier_and_parsing(tmp_path: Path) -> None:
     assert parse_cluster({}).instance_size is None
     error = AtlasApiError("token", 401, "INVALID_CREDENTIALS")
     assert str(error) == "Atlas API token failed (HTTP 401, INVALID_CREDENTIALS)."
+
+
+# Capabilities ------------------------------------------------------------------------------
+
+
+def test_document_probes_and_cleanup(tmp_path: Path) -> None:
+    environ = _env(tmp_path)
+    settings = resolve_mongodb(environ=environ, root=default_root(environ))
+    server = Server()
+    store = MongoDocumentStore(settings, driver=server.driver())
+    assert capabilities.probe_crud(store).status == "verified"
+    validation = capabilities.probe_validation(store)
+    assert validation.status == "verified" and "121" in validation.detail
+    assert capabilities.probe_vector_storage(store).status == "verified"
+    dropped = capabilities.cleanup(store)
+    assert set(dropped) == {"dpl_probe_documents", "dpl_probe_validated", "dpl_probe_vectors"}
+    assert not any(name.startswith("dpl_probe_") for name in server.databases["example_db"])
+
+
+def test_similarity_pipeline_matches_exact_cosine() -> None:
+    vectors = capabilities._vectors()
+    query = list(vectors[0])
+    pipeline = capabilities.similarity_pipeline(query, 3)
+    assert [next(iter(stage)) for stage in pipeline] == ["$project", "$sort", "$limit"]
+    assert len(pipeline) < 50  # Free-tier aggregation stage limit
+
+
+@pytest.mark.usefixtures("deployed")
+def test_report_keeps_documented_and_observed_apart() -> None:
+    report = capabilities.CapabilityReport(
+        "mongodb-atlas",
+        (
+            capabilities.ProbeResult(Capability.CHANGE_STREAMS, "change-stream", "verified", "ok"),
+            capabilities.ProbeResult(
+                Capability.VECTOR_INDEX, "atlas-vector-search", "skipped", "x"
+            ),
+        ),
+        {"version": "8.0.4"},
+    ).describe()
+    entries = report["capabilities"]
+    assert isinstance(entries, dict)
+    # The registry's evidence and this run's probe result stay separate entries.
+    assert entries["change-streams"] == {"documented": "verified", "probe": "verified"}
+    assert entries["vector-index"] == {"documented": "verified", "probe": "skipped"}
+    assert entries["relational-sql"] == {"documented": "unsupported", "probe": "skipped"}
+    registry = provider("mongodb-atlas")
+    assert registry.evidence(Capability.CHANGE_STREAMS).value == "verified"
+    assert {quota.metric for quota in registry.quotas} >= {"storage", "search-indexes"}
+
+
+def test_a_report_needs_the_provider_registered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Probes and ``outcome`` need no registry; ``describe`` fails as the lab's lookup does."""
+    _register(monkeypatch)
+    report = capabilities.CapabilityReport(
+        "mongodb-atlas",
+        (capabilities.ProbeResult(Capability.CHANGE_STREAMS, "change-stream", "verified", "ok"),),
+        {},
+    )
+    assert report.outcome(Capability.CHANGE_STREAMS) == "verified"
+    assert report.outcome(Capability.VECTOR_INDEX) == "skipped"
+    with pytest.raises(KeyError, match=r"Unknown provider 'mongodb-atlas'; known: \."):
+        report.describe()
+
+
+@pytest.mark.usefixtures("documented_profile")
+def test_the_documented_profile_reports_documented_evidence() -> None:
+    described = capabilities.CapabilityReport("mongodb-atlas", (), {}).describe()
+    assert described["capabilities"] == {
+        capability.value: {"documented": evidence.value, "probe": "skipped"}
+        for capability, evidence in MONGODB_ATLAS.capabilities.items()
+    }
+
+
+def test_discover_runs_every_probe_and_leaves_nothing_behind(tmp_path: Path) -> None:
+    """Probes the fake cannot serve fail on their own; the cleanup still drops every probe."""
+    server = Server()
+    report = capabilities.discover(_store(tmp_path, server), provider_id="mongodb-atlas")
+    assert [item.probe for item in report.results] == [
+        "crud",
+        "json-schema-validation",
+        "aggregation",
+        "multi-document",
+        "change-stream",
+        "text-index",
+        "double-arrays",
+        "aggregation-cosine",
+    ]
+    assert report.server["version"] == "8.0.4" and report.server["replica_set"] is True
+    assert not any(name.startswith("dpl_probe_") for name in server.databases["example_db"])
+
+
+def test_the_probe_vectors_use_the_module_seed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``VECTOR_SEED`` is neutral by default and read on every call, so a deployment can set it."""
+    assert capabilities.VECTOR_SEED == "dpl-probe"
+    assert capabilities._vectors() == vector.synthetic_vectors(32, 8, seed="dpl-probe")
+    monkeypatch.setattr(capabilities, "VECTOR_SEED", "example-seed")
+    assert capabilities._vectors() == vector.synthetic_vectors(32, 8, seed="example-seed")
+    assert capabilities._vectors() != vector.synthetic_vectors(32, 8, seed="dpl-probe")
+
+
+# Quota -------------------------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("documented_profile")
+def test_quota_report_keeps_unknowns_unknown(tmp_path: Path) -> None:
+    server = Server()
+    server.databases["example_db"] = {"a": {"1": {}}}
+    by_metric = {
+        item.quota.metric: item.describe()
+        for item in provider_registry.assess(mongodb_quota.measure(_store(tmp_path, server)))
+    }
+    assert by_metric["storage"]["basis"] == "estimated"
+    assert by_metric["collections"]["basis"] == "measured" and by_metric["collections"]["used"] == 1
+    for metric in ("connections", "operations-per-second", "data-transfer-in", "data-transfer-out"):
+        assert by_metric[metric]["action"] == "unknown" and by_metric[metric]["used"] is None
+
+
+@pytest.mark.usefixtures("documented_profile")
+def test_measurements_fit_the_documented_quotas(tmp_path: Path) -> None:
+    """Every metric and unit is a quota of the profile, so ``assess`` accepts them all."""
+    server = Server(data_size=100_000_000)
+    server.databases["example_db"] = {"a": {"1": {}}, "b": {}}
+    measured = mongodb_quota.measure(_store(tmp_path, server))
+    assessed = {item.quota.metric: item for item in provider_registry.assess(measured)}
+    assert set(assessed) == {item.metric for item in MONGODB_ATLAS.quotas}
+    storage = next(item for item in measured if item.metric == "storage")
+    assert storage.value == 100_000_000 + 100 + 4096 and storage.basis is Basis.ESTIMATED
+    assert assessed["storage"].ratio == pytest.approx(storage.value / (0.5 * 10**9))
+    assert assessed["collections"].measurement is not None
+    assert assessed["collections"].measurement.value == 2
+    assert assessed["search-indexes"].ratio == 0
+    assert assessed["connections"].action is Action.UNKNOWN
+
+
+def test_the_basis_follows_the_login_s_roles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Counts are measured only with a role that lists every database; otherwise lower bounds."""
+    server = Server()
+    server.databases["example_db"] = {"a": {}}
+    store = _store(tmp_path, server)
+
+    def bases() -> dict[str, Basis]:
+        return {item.metric: item.basis for item in mongodb_quota.measure(store)}
+
+    counted = ("databases", "collections", "search-indexes")
+    assert {bases()[metric] for metric in counted} == {Basis.MEASURED}
+    monkeypatch.setattr(store, "roles", lambda: ["readWriteAnyDatabase@example_db"])
+    assert {bases()[metric] for metric in counted} == {Basis.LOWER_BOUND}
+
+    def refused() -> list[str]:
+        raise MongoStoreError("connection status", "not authorised for this operation", 13)
+
+    monkeypatch.setattr(store, "roles", refused)
+    assert {bases()[metric] for metric in counted} == {Basis.LOWER_BOUND}
+    assert bases()["storage"] is Basis.ESTIMATED
+
+
+def test_search_indexes_the_login_cannot_list_stay_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refused(self: Collection, name: str | None = None) -> list[dict[str, Any]]:
+        raise OperationFailure("not supported", 115)
+
+    monkeypatch.setattr(Collection, "list_search_indexes", refused)
+    server = Server()
+    server.databases["example_db"] = {"a": {}}
+    measured = {item.metric: item for item in mongodb_quota.measure(_store(tmp_path, server))}
+    assert measured["search-indexes"].value is None
+    assert measured["search-indexes"].method == "$listSearchIndexes over 1 listable database(s)"
+    assert measured["databases"].value == 1
+
+
+def test_measurements_carry_the_provider_and_one_utc_time(tmp_path: Path) -> None:
+    measured = mongodb_quota.measure(_store(tmp_path, Server()), provider_id="example-other")
+    assert {item.provider_id for item in measured} == {"example-other"}
+    stamps = {item.measured_at for item in measured}
+    assert len(stamps) == 1
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", stamps.pop() or "")
+    assert [item.value for item in measured[4:]] == [None] * 4

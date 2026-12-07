@@ -140,6 +140,8 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.document.mongodb",
         f"{PACKAGE}.document.mongodb.store",
         f"{PACKAGE}.document.mongodb.atlas",
+        f"{PACKAGE}.document.mongodb.capabilities",
+        f"{PACKAGE}.document.mongodb.quota",
         f"{PACKAGE}.analytical",
         f"{PACKAGE}.analytical.motherduck",
         f"{PACKAGE}.analytical.engine",
@@ -238,6 +240,16 @@ def test_the_tidb_modules_import_no_driver(name: str) -> None:
     assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
 
 
+@pytest.mark.parametrize("name", ["capabilities", "quota"])
+def test_the_mongodb_capability_and_quota_modules_import_no_driver(name: str) -> None:
+    """They reach PyMongo through the document store they are given, never directly."""
+    source = (SOURCE_ROOT / "document" / "mongodb" / f"{name}.py").read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    tops = {name.split(".", 1)[0] for name in names}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
+    assert f"{PACKAGE}.document.mongodb.store" in names
+
+
 @pytest.mark.parametrize("path", _sources(), ids=_module_name)
 def test_module_imports_only_what_its_layer_allows(path: Path) -> None:
     source = path.read_text(encoding="utf-8")
@@ -313,6 +325,13 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
         ("import importlib\nimportlib.import_module('pymongo')\n", f"{PACKAGE}.document"),
         ("import requests\n", f"{PACKAGE}.document.mongodb.atlas"),
         ("import bson\n", f"{PACKAGE}.document.mongodb.store"),
+        ("import pymongo\n", f"{PACKAGE}.document.mongodb.capabilities"),
+        ("from bson import ObjectId\n", f"{PACKAGE}.document.mongodb.capabilities"),
+        ("from pymongo import MongoClient\n", f"{PACKAGE}.document.mongodb.quota"),
+        (
+            "import importlib\nimportlib.import_module('pymongo')\n",
+            f"{PACKAGE}.document.mongodb.quota",
+        ),
         ("import google.cloud.bigquery\n", f"{PACKAGE}.google.errors"),
         ("from google.auth import default\n", f"{PACKAGE}.google.project"),
         ("from google.cloud import pubsub_v1\n", f"{PACKAGE}.google"),

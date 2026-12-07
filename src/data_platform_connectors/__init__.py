@@ -20,8 +20,9 @@ driver.
   capability probes and quota figures, over the MySQL client and with no extra of their own;
 * :mod:`~data_platform_connectors.document` - store-independent document publication
   (``document.publication``), MongoDB settings (``document.mongodb.settings``), the MongoDB
-  document store (``document.mongodb.store``, ``mongodb`` extra for PyMongo) and the Atlas
-  Administration API client (``document.mongodb.atlas``);
+  document store (``document.mongodb.store``, ``mongodb`` extra for PyMongo), the Atlas
+  Administration API client (``document.mongodb.atlas``), the capability probes
+  (``document.mongodb.capabilities``) and the quota figures (``document.mongodb.quota``);
 * :mod:`~data_platform_connectors.analytical` - MotherDuck settings
   (``analytical.motherduck.settings``), the analytical engine over local DuckDB and MotherDuck
   (``analytical.engine``, ``duckdb`` extra), and the MotherDuck account check and reconciled
