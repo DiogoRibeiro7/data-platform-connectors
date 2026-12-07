@@ -165,6 +165,7 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.analytical.motherduck.publication",
         f"{PACKAGE}.analytical.motherduck.capabilities",
         f"{PACKAGE}.analytical.motherduck.quota",
+        f"{PACKAGE}.cli.motherduck",
         f"{PACKAGE}.google",
         f"{PACKAGE}.google.auth",
         f"{PACKAGE}.google.bigquery",
@@ -512,6 +513,9 @@ def test_the_scan_sees_the_dynamic_duckdb_and_pyarrow_imports(
         ("import pyarrow\n", f"{PACKAGE}.analytical.motherduck.account"),
         ("import pyarrow\n", f"{PACKAGE}.analytical.motherduck.quota"),
         ("def f():\n    import pyarrow\n", f"{PACKAGE}.analytical.motherduck"),
+        ("import duckdb\n", f"{PACKAGE}.cli.motherduck"),
+        ("import importlib\nimportlib.import_module('duckdb')\n", f"{PACKAGE}.cli.motherduck"),
+        ("import pyarrow\n", f"{PACKAGE}.cli.motherduck"),
         ("from pyarrow import parquet\n", f"{PACKAGE}.object_storage.s3"),
     ],
 )
@@ -519,6 +523,16 @@ def test_the_check_refuses_duckdb_and_pyarrow_outside_their_modules(
     source: str, module: str
 ) -> None:
     assert violations(source, module)
+
+
+def test_the_motherduck_cli_imports_no_driver() -> None:
+    """It reaches DuckDB through the engine and pyarrow through the publication, never directly."""
+    source = (SOURCE_ROOT / "cli" / "motherduck.py").read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    tops = {name.split(".", 1)[0] for name in names}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
+    expected = {f"{PACKAGE}.analytical.engine", f"{PACKAGE}.analytical.motherduck.publication"}
+    assert expected <= names
 
 
 def test_the_check_allows_duckdb_and_pyarrow_in_their_own_modules() -> None:

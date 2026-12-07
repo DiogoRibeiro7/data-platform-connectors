@@ -38,6 +38,8 @@ functions, with only their imports and the default source cache changed; they ne
 and install no console script.
 The lab's MongoDB CLI comes from the same source commit as a plain function too, with only its
 imports changed; it needs no new extra.
+The lab's MotherDuck CLI comes from the same source commit as plain functions too, with only its
+imports and the default of `query --cache-root` changed; it needs no new extra.
 
 ### Added
 
@@ -153,13 +155,38 @@ imports changed; it needs no new extra.
 - New tests for the MotherDuck capability probes and quota figures against an in-memory
   DuckDB playing MotherDuck (`tests/test_analytical_motherduck_capabilities.py` and
   `tests/test_analytical_motherduck_quota.py`): the lab tests these modules only through its
-  `motherduck` command, whose tests stay in the lab. They cover every probe verified and the
-  tables dropped, failed probes, the seed, reports with the documented profile, a deployment's
-  provider or nothing registered, and quota figures assessed against the documented quotas.
+  `motherduck` command, whose tests come here with `cli.motherduck` (below). They cover every
+  probe verified and the tables dropped, failed probes, the seed, reports with the documented
+  profile, a deployment's provider or nothing registered, and quota figures assessed against
+  the documented quotas.
 - The dependency boundary test allows `pyarrow` in `analytical.motherduck.capabilities` too,
   and covers `analytical.motherduck.quota`, which imports no driver; the package test checks
   that both use core's provider model, the registry's `provider` and the MotherDuck
   settings' `PROVIDER_ID`, and that only the join probe needs pyarrow.
+- The MotherDuck CLI (`data_platform_connectors.cli.motherduck`), the lab's module with only its
+  imports and the default of `query --cache-root` changed: `check`, `connect`, `capabilities`,
+  `inspect`, `quota`, `publish`, `reconcile`, `compare` and `query`, a plain
+  `main(argv, environ=..., engines=...)` with `default_engines`, `export_parquet` and
+  `install_parquet_exporter`, through which a deployment installs the verified Parquet exporter
+  that `query --parquet-out` writes with. It imports no driver: `check` and a `publish` preview
+  need no extra, and `motherduck` covers every other command.
+- Byte-equality tests frozen from the lab
+  ([`tests/test_lab_compatibility_cli_motherduck.py`](tests/test_lab_compatibility_cli_motherduck.py)),
+  in 90 cases, on Python 3.11 to 3.14: the `prog` string, help texts, messages, warnings,
+  refusals and sanitised errors, the exit codes, the JSON the commands print and write, and
+  every statement the commands send through the engine to one in-memory DuckDB database behind
+  recording stand-ins, with argparse's version-specific usage wrapping and choice quoting
+  normalised and the probe vectors drawn from a neutral seed.
+- Tests moved from the lab: the MotherDuck command's tests (`tests/test_cli_motherduck.py`), with
+  neutral fixtures, the documented `motherduck` profile registered and a stand-in for the
+  Parquet exporter. New: the default cache read when the parser is built, `query --parquet-out`
+  without an exporter, and `quota` with no provider registered.
+- The dependency boundary test covers `cli.motherduck`, which imports the standard library, core
+  and this package only, and refuses DuckDB and pyarrow in it; the package test checks that it
+  uses core's `Action`, `gate`, `Rejected` and `PublicationError`, the registry's `assess`, the
+  shared support, the engine and the MotherDuck modules. CI runs the MotherDuck CLI's `check` from
+  the wheel with every extra, a local `query` with the `motherduck` extra, and the same `query`,
+  which exits 3 naming DuckDB, without the `duckdb` and `motherduck` extras.
 - Google Cloud (`data_platform_connectors.google`):
   - `errors`: `GcpError`, `GcpPolicyError` and the sanitisation of Google failures; needs no
     extra;
@@ -317,6 +344,11 @@ imports changed; it needs no new extra.
   `DEFAULT_DATABASE`, and keeps its probe vectors, and every statement and report, byte for
   byte. Another seed changes only the vectors the probes insert and the query vector they rank
   by; in the frozen vector scenarios every probe passes or fails as with the lab's seed.
+- **The MotherDuck CLI reads the default source cache when it builds its parser.** The default
+  of `cli.motherduck`'s `query --cache-root` is `cli.support.DEFAULT_CACHE` (below) as it stands
+  each time `main` builds the parser; the lab's `motherduck/cli.py` imported the value once, so a
+  value set afterwards never reached it. With the lab's value set at start-up, every default and
+  every call to its resolver is the lab's, byte for byte.
 - **The CLI source cache has a neutral default.** `cli.support.DEFAULT_CACHE`, the default
   `--cache-root` of `add_pin_arguments`, is `~/.cache/data-platform-connectors/sources` (the lab's
   was its research cache, `~/.cache/data-platform-lab/research`). It is a module global read every
@@ -361,6 +393,16 @@ imports changed; it needs no new extra.
 - The MotherDuck probe names and tables (`dpl_probe_*`, `__dpl_local_ids`), the local file name
   `dpl-saas-mode-probe.csv` and every message. Without pyarrow the join probe lets
   `ModuleNotFoundError` through, after `discover` has dropped the probe tables.
+- The MotherDuck CLI's `prog` string, `data-platform-lab motherduck`, and every help text,
+  message and warning, including "The token expires within 14 days; rotate it
+  (docs/motherduck.md).", which points to the lab's documentation, and the error without an
+  exporter, "No Parquet exporter is installed; the data-platform-lab entry point installs one."
+  Its subcommands accept abbreviated options (`query --sq` for `--sql`), as the lab's did: only
+  the top-level parser sets `allow_abbrev=False`.
+- The MotherDuck CLI's `capabilities`, `quota` and the quota gate of `publish --apply` read the
+  provider registry, as the lab's read the lab's. With no `motherduck` registered, `capabilities`
+  raises the registry's `KeyError` ("Unknown provider 'motherduck'; known: .") and `quota` its
+  `KeyError` for the measurements ("Unknown provider 'motherduck' in measurements.").
 - The BigQuery job label `dpl` is `data-platform-lab`, as recorded on the lab's jobs.
 - Without google-auth, the Google modules raise `GcpError`, "google-auth is not installed (poetry
   install --extras gcp)", naming the lab's `gcp` extra, which this package now has too;

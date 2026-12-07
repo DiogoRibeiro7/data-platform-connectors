@@ -114,6 +114,9 @@ report needs none.
 The `cli` modules need no extra either, and the package installs no console script: each CLI is a
 plain `main(argv, environ=...)` that a deployment's own command line calls. `cli.tidb` connects
 through `relational.mysql.client`, so only its connecting commands need `mysql`.
+`cli.motherduck` imports no driver either: it reaches DuckDB only through `analytical.engine`, and
+pyarrow only through the engine and `analytical.motherduck.publication`. Its `check` and a
+`publish` preview need no extra, and the `motherduck` extra covers every other command.
 
 `cli.mongodb` connects through `document.mongodb.store`, so only the commands that open a
 database (`connect`, `capabilities`, `inspect`, `quota`, `publish --apply` and `reconcile`) need
@@ -156,6 +159,7 @@ Atlas Administration API through `urllib`.
 | `data_platform_connectors.analytical.motherduck.publication` | reconciled publication of one pinned table: a content-addressed `<table>__<Parquet SHA-256[:12]>` table created by one `CREATE TABLE ... AS SELECT` with explicit casts, reconciled in a separate session (schema, row count, key uniqueness, column profile, content SHA-256), then accepted in the `dpl_publications` ledger, with `published`, `reused` or `recovered` receipts; `latest_accepted` and `ledger_rows` read the ledger. The Arrow table needs the `motherduck` extra |
 | `data_platform_connectors.analytical.motherduck.capabilities` | `discover`, which probes one MotherDuck database through a remote and a hybrid engine (the server catalogue, the local policy's guard and SaaS-mode isolation, a JSON column, rollback and commit, a grouped aggregate, a local Arrow table joined to a remote table, `DOUBLE[]` vectors and `array_cosine_similarity`), records each probe as `verified` or `failed` with a value-free detail, and drops its `dpl_probe_*` tables; `Probes`, `ProbeResult` and `CapabilityReport`, whose `describe()` sets each outcome beside the registered provider's documented evidence ([below](#motherduck-capability-reports-need-a-registered-provider)); `VECTOR_SEED`, the seed of the probe vectors ([below](#motherduck-probe-vectors-have-a-neutral-seed)). The join probe needs the `motherduck` extra |
 | `data_platform_connectors.analytical.motherduck.quota` | `measure`: the storage (a lower bound, over the databases this login owns) and compute (estimated) figures SQL exposes, as core `Measurement`s, with users and service accounts unknown and any figure that cannot be read unknown, never zero; `activity`: this month's query count, execution time and transfer, observed, not metered |
+| `data_platform_connectors.cli.motherduck` | the MotherDuck CLI, `main(argv, environ=..., engines=...)`: `check`, `connect`, `capabilities`, `inspect`, `quota`, `publish` (a preview, or `--apply`), `reconcile`, `compare` and `query` (one read-only `SELECT` under an explicit policy, over exact pins or an accepted table if asked), each printing one JSON document and never the token, with exact pins resolved through `cli.support`; `query --parquet-out` writes through the exporter a deployment installs with `install_parquet_exporter` |
 | `data_platform_connectors.google.settings` | Google Cloud identifiers and policy (never credentials): the project, BigQuery (dataset, location, mode, byte ceiling), Firestore, Workload Identity Federation, inactive future services, and credential-like names in `.env.gcp` |
 | `data_platform_connectors.google.errors` | `GcpError` and `GcpPolicyError`; `sanitise`, `from_http` and `guard` turn any Google failure into an operation, a fixed category, the HTTP status and Google's reason code, never the original message; needs no Google library |
 | `data_platform_connectors.google.auth` | Application Default Credentials: `load_credentials` (refuses service account key files), `classify`, `verify` (reports a refresh and the token's lifetime, never the token) and `session_transport`; needs google-auth |
@@ -247,6 +251,14 @@ once at start-up (the lab will set its own). The CLIs only pass the path on to t
 resolver, which is what reads the cache. With the lab's value set, every output is the lab's own;
 [`tests/test_lab_compatibility_cli_tidb.py`](tests/test_lab_compatibility_cli_tidb.py) runs in
 that mode.
+
+`cli.motherduck` reads it in the same way: its `publish`, `reconcile` and `compare` take their
+pins from `add_pin_arguments`, and the default of its `query --cache-root` is
+`cli.support.DEFAULT_CACHE` as it stands when `main` builds the parser. The lab's
+`motherduck/cli.py` imported the value once, so a value set afterwards never reached `query`;
+with the lab's value set at start-up, both give the lab's default.
+[`tests/test_lab_compatibility_cli_motherduck.py`](tests/test_lab_compatibility_cli_motherduck.py)
+runs in that mode too.
 
 ## Provider registry
 
@@ -423,8 +435,26 @@ statement with its parameters, the cleanup, the reports, every error message and
 freezes them from the lab's own code at the source commit, against a recording engine with
 scripted faults, with the registry holding the documented profile, a deployment's verified
 provider, nothing, or another provider only. The lab's Parquet export of query results
-(`analytical/export.py`) and its `motherduck` command line, with the quota and capability
-commands and their tests, stay in the lab.
+(`analytical/export.py`) stays in the lab.
+
+The MotherDuck CLI (`cli.motherduck`) is the lab's `motherduck/cli.py`, with only its imports and
+the default of `query --cache-root` ([above](#the-cli-source-cache-has-a-neutral-default))
+changed. It stays plain functions, `main(argv, environ=..., engines=...)`, `default_engines`,
+`export_parquet` and the command functions, and this package installs no console script: the
+lab's `data-platform-lab motherduck` keeps calling it. Its module globals (`pinned_source`, which
+the lab's tests patch, and `_exporter`, which `install_parquet_exporter` sets) stay module
+globals with the same names. The verified Parquet export stays in the lab, whose entry point
+installs it; with no exporter installed, `query --parquet-out` raises the lab's `RuntimeError`.
+The `prog` string, every help text, message, warning, refusal and sanitised error, the exit
+codes, the JSON the commands print and write, and every statement the commands send through the
+engine are the lab's bytes:
+[`tests/test_lab_compatibility_cli_motherduck.py`](tests/test_lab_compatibility_cli_motherduck.py)
+freezes them in 90 cases, run against one in-memory DuckDB database behind recording stand-ins
+for MotherDuck's connections, from the same commit and on Python 3.11 to 3.14; only argparse's
+own usage wrapping and choice quoting are normalised, and the probe vectors come from a neutral
+seed. For the same reason the strings that name the lab are kept: the `prog` string
+`data-platform-lab motherduck`, the error without an exporter ("the data-platform-lab entry point
+installs one") and the token warning, which points to the lab's `docs/motherduck.md`.
 
 The Google Cloud modules (`google.errors`, `.auth`, `.project`, `.bigquery`, `.storage` and
 `.pubsub`) are copied the same way. Their `import_module` globals (in `google.auth`,
@@ -559,6 +589,15 @@ KeyError: "Unknown provider 'motherduck'; known: ."
 A deployment registers its own `motherduck` provider before asking for a report, or
 `providers.documented.MOTHERDUCK`, whose evidence is `documented` except for the document
 store, which it documents as `unsupported`.
+
+`cli.motherduck` reads the registry the same way: its `capabilities` describes the report through
+it, and its `quota` and the quota gate of `publish --apply` assess the figures with the registry's
+`assess`. With no `motherduck` registered, `capabilities` raises the `KeyError` above, and `quota`
+and `publish --apply` raise the registry's `KeyError` for the measurements, as the lab's would:
+
+```text
+KeyError: "Unknown provider 'motherduck' in measurements."
+```
 
 ### Google capability reports need registered providers
 

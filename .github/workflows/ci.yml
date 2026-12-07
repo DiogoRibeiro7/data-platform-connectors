@@ -385,6 +385,36 @@ jobs:
               else:
                   raise SystemExit("queried without DuckDB")
 
+          # The MotherDuck CLI checks settings without any driver. A local query needs DuckDB and
+          # pyarrow (motherduck); without DuckDB it exits 3, naming DuckDB.
+          from data_platform_connectors.cli import motherduck as motherduck_cli
+
+
+          def motherduck_command(argv):
+              """Run the MotherDuck CLI on neutral settings; return its exit status and report."""
+              output = io.StringIO()
+              status = 0
+              with contextlib.redirect_stdout(output):
+                  try:
+                      motherduck_cli.main(argv, environ=motherduck_environ)
+                  except SystemExit as error:
+                      status = error.code
+              return status, json.loads(output.getvalue())
+
+
+          motherduck_environ = {
+              "MOTHERDUCK_TOKEN": "example-header.example-payload.example-signature",
+              "MOTHERDUCK_DATABASE": "example_db",
+          }
+          status, report = motherduck_command(["check"])
+          assert (status, report["status"]) == (0, "valid"), report
+          if extra == "motherduck":
+              status, report = motherduck_command(["query", "--sql", "SELECT 6 * 7"])
+              assert (status, report["rows"]) == (0, [[42]]), report
+          elif extra != "duckdb":
+              status, report = motherduck_command(["query", "--sql", "SELECT 6 * 7"])
+              assert status == 3 and "DuckDB is not installed" in report["error"], report
+
           # A publication plan needs no driver; its Arrow table needs pyarrow (parquet,
           # motherduck, bigquery or gcp).
           source = SourceTable(
