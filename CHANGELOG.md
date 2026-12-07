@@ -36,6 +36,9 @@ come from the same source commit too, with only their imports changed, and bring
 The lab's CLI support, configuration CLI and TiDB CLI come from the same source commit as plain
 functions, with only their imports and the default source cache changed; they need no new extra
 and install no console script.
+The lab's Google Cloud CLI and its runtime come from the same source commit as plain functions
+too, with only their imports changed, and bring the lab's quota gate for publications with them;
+they need no new extra and install no console script.
 
 ### Added
 
@@ -276,6 +279,34 @@ and install no console script.
   checks that they use core's provider model and `Rejected`, the registry's lookups, the shared
   support and the MySQL client. CI runs the TiDB CLI's `check` from the wheel with every extra,
   and `connect`, which exits 3 naming PyMySQL, without the `mysql` extra.
+- The Google Cloud CLI and its runtime, the lab's modules with only their imports changed:
+  - `cli.google`: `gcp_main` (`check`, `auth`, `health`, `capabilities`, `quota`),
+    `bigquery_main` (`inspect`, `query-plan`, `query`, `publish`, `verify`, `publications`) and
+    `firestore_main` (`inspect`, `query`, `publish`, `verify`), each
+    `(argv, environ=..., hooks=...)`, and `quota_gate`, the publications' quota gate, which
+    fails closed on an unmeasured figure;
+  - `cli.google_runtime`: `Hooks`, `Session`, `fail` and `run`: credentials under the lab's
+    policy, the billing state read and enforced before any adapter opens, sanitised failures
+    with the exit codes 2, 3 and 4, and every session closed.
+  No console script is installed. Neither module imports a Google library or pyarrow: `gcp
+  check` and publication plans need no extra, and the `gcp` extra covers every command.
+- Byte-equality tests frozen from the lab
+  ([`tests/test_lab_compatibility_cli_google.py`](tests/test_lab_compatibility_cli_google.py)),
+  in 214 cases, on Python 3.11 to 3.14: the `prog` strings, help texts, messages, refusals and
+  sanitised errors, the exit codes, the JSON the commands print and write, and every credential
+  load, REST request, query, load, read and write, and session close, in order, against
+  recording stand-ins for google-auth and its REST session, google-cloud-bigquery,
+  google-cloud-firestore and pyarrow; and `quota_gate` and `run` on their own.
+- Tests moved from the lab: the `gcp`, `bigquery` and `firestore` command tests
+  (`tests/test_cli_google.py`), with the documented BigQuery and Firestore profiles registered,
+  and the quota gate's own test, which `tests/test_google_publication.py` could not take while
+  the gate stayed in the lab.
+- The dependency boundary test covers `cli.google` and `cli.google_runtime`, which import the
+  standard library, core and this package only; the package test checks that they use core's
+  `Action`, `Measurement`, `gate`, `Rejected`, `ConfigurationError` and `PublicationError`, the
+  registry's `assess`, the shared support and the `google` modules. CI runs `gcp check` from the
+  wheel with every extra, and `gcp auth`, which exits 3 naming google-auth, without a Google
+  extra.
 
 ### Differs from data-platform-lab
 
@@ -369,6 +400,20 @@ and install no console script.
   CLI's `capabilities`, `quota` and quota gate read the provider registry, as the lab's read the
   lab's. Until a deployment registers its providers, `providers` lists none and `quota` assesses
   nothing, and the TiDB commands raise the registry's `KeyError` for `tidb-starter`.
+- The Google CLIs' `prog` strings, `data-platform-lab gcp`, `data-platform-lab bigquery` and
+  `data-platform-lab firestore`, the module docstring of `cli.google`, which names them, and every
+  help text and message. As in the lab, the options of a subcommand still accept abbreviations
+  (`health --serv bigquery`): `allow_abbrev=False` is set on the top-level parsers only.
+- Billing fails closed, as in the lab: with billing enabled while `GCP_ALLOW_BILLING` is false
+  (its default), every command that loads credentials stops before it touches a service; writes
+  are refused while the billing state is unknown; and standard BigQuery mode needs
+  `GCP_ALLOW_BILLING=true`. `quota_gate` refuses a publication while a required figure could not
+  be measured ("Quota gate: storage could not be measured; hosted publication fails closed until
+  it can be.").
+- `gcp capabilities`, `gcp quota` and the quota gate of `bigquery publish --apply` and
+  `firestore publish --apply` read the provider registry, as the lab's read the lab's. Until a
+  deployment registers `bigquery` and `firestore`, they raise the registry's `KeyError`, which
+  `run` lets through after closing every session.
 
 ## [0.1.0] - 2026-12-07
 

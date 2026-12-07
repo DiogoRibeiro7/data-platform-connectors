@@ -188,6 +188,8 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.cli",
         f"{PACKAGE}.cli.config",
         f"{PACKAGE}.cli.tidb",
+        f"{PACKAGE}.cli.google",
+        f"{PACKAGE}.cli.google_runtime",
         *NO_EXTRA,
     } <= modules
 
@@ -267,6 +269,14 @@ def test_the_tidb_modules_import_no_driver(name: str) -> None:
 @pytest.mark.parametrize("name", ["support", "config", "tidb"])
 def test_the_cli_modules_import_no_driver(name: str) -> None:
     """They reach PyMySQL through the MySQL client, so importing them loads no driver."""
+    source = (SOURCE_ROOT / "cli" / f"{name}.py").read_text(encoding="utf-8")
+    tops = {name.split(".", 1)[0] for _, name in _imported_names(ast.parse(source))}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
+
+
+@pytest.mark.parametrize("name", ["google", "google_runtime"])
+def test_the_google_cli_modules_import_no_client_library(name: str) -> None:
+    """They reach Google Cloud and pyarrow through the ``google`` modules, never directly."""
     source = (SOURCE_ROOT / "cli" / f"{name}.py").read_text(encoding="utf-8")
     tops = {name.split(".", 1)[0] for _, name in _imported_names(ast.parse(source))}
     assert tops <= {*sys.stdlib_module_names, "data_platform_core", PACKAGE}, sorted(tops)
@@ -419,6 +429,13 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
         ("import pymysql\n", f"{PACKAGE}.cli.tidb"),
         ("import boto3\n", f"{PACKAGE}.cli.config"),
         ("import pyarrow\n", f"{PACKAGE}.cli.support"),
+        ("import google.cloud.bigquery\n", f"{PACKAGE}.cli.google"),
+        ("import pyarrow\n", f"{PACKAGE}.cli.google"),
+        ("from google.auth import default\n", f"{PACKAGE}.cli.google_runtime"),
+        (
+            "import importlib\nimportlib.import_module('google.cloud.firestore')\n",
+            f"{PACKAGE}.cli.google_runtime",
+        ),
     ],
 )
 def test_the_check_refuses_drivers_outside_their_extra_and_relative_imports(

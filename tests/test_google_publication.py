@@ -365,7 +365,7 @@ def _assessed(measurements: list[Measurement], provider: str) -> list[Assessment
 
 @pytest.mark.usefixtures("documented")
 def test_the_documented_quotas_gate_the_figures() -> None:
-    """What the lab's quota gate decides from; the gate itself is the lab's command line."""
+    """What the quota gate decides from; the gate itself is ``cli.google.quota_gate``."""
     unknown = [Measurement("firestore", "storage", None, "bytes", "requires billing", "t")]
     assessed = _assessed(unknown, "firestore")
     storage = next(item for item in assessed if item.quota.metric == "storage")

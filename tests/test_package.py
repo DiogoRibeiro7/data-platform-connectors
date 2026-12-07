@@ -21,6 +21,7 @@ from data_platform_core import observability as core_observability
 from data_platform_core import tables as core_tables
 from data_platform_core.broker import store as core_broker
 from data_platform_core.config import dotenv as core_dotenv
+from data_platform_core.config import errors as core_config_errors
 from data_platform_core.config import extensions as core_extensions
 from data_platform_core.config import providers as core_providers
 from data_platform_core.config.secrets import Secret
@@ -39,6 +40,8 @@ from data_platform_connectors.analytical.motherduck import publication as mother
 from data_platform_connectors.analytical.motherduck import quota as motherduck_quota
 from data_platform_connectors.analytical.motherduck import settings as motherduck_settings
 from data_platform_connectors.cli import config as cli_config
+from data_platform_connectors.cli import google as cli_google
+from data_platform_connectors.cli import google_runtime as cli_google_runtime
 from data_platform_connectors.cli import support as cli_support
 from data_platform_connectors.cli import tidb as cli_tidb
 from data_platform_connectors.document import publication
@@ -52,6 +55,7 @@ from data_platform_connectors.google import bigquery as google_bigquery
 from data_platform_connectors.google import capabilities as google_capabilities
 from data_platform_connectors.google import errors as google_errors
 from data_platform_connectors.google import firestore as google_firestore
+from data_platform_connectors.google import project as google_project
 from data_platform_connectors.google import publication as google_publication
 from data_platform_connectors.google import pubsub as google_pubsub
 from data_platform_connectors.google import quota as google_quota
@@ -602,6 +606,34 @@ def test_the_cli_modules_use_core_the_registry_and_the_shared_support() -> None:
     assert vars(cli_tidb)["quota"] is tidb_quota
     assert vars(cli_tidb)["identities"] is tidb_identities
     assert vars(cli_tidb)["capabilities"] is tidb_capabilities
+
+
+def test_the_google_cli_and_runtime_use_core_the_registry_and_the_google_modules() -> None:
+    """Nothing is copied: the gate, refusal and errors are core's, the adapters the package's."""
+    assert vars(cli_google)["assess"] is provider_registry.assess
+    for name in ("Action", "Measurement", "gate"):
+        assert vars(cli_google)[name] is getattr(core_providers, name), name
+    for name in ("EXIT_REJECTED", "Rejected", "add_pin_arguments", "emit", "is_large"):
+        assert vars(cli_google)[name] is getattr(cli_support, name), name
+    assert vars(cli_google)["Rejected"] is core_errors.Rejected
+    assert vars(cli_google)["pinned_source"] is cli_support.pinned_source
+    for name in ("Hooks", "Session", "run"):
+        assert vars(cli_google)[name] is getattr(cli_google_runtime, name), name
+    assert vars(cli_google)["capabilities"] is google_capabilities
+    assert vars(cli_google)["quota"] is google_quota
+    assert vars(cli_google)["bq_publication"] is google_publication
+    assert vars(cli_google)["publish_documents"] is publication.publish
+    assert vars(cli_google)["read_project"] is google_project.read_project
+    assert vars(cli_google)["resolve_project"] is google_settings.resolve_project
+    assert vars(cli_google_runtime)["ConfigurationError"] is core_config_errors.ConfigurationError
+    assert vars(cli_google_runtime)["PublicationError"] is core_tables.PublicationError
+    assert vars(cli_google_runtime)["Rejected"] is core_errors.Rejected
+    assert vars(cli_google_runtime)["GcpError"] is GcpError
+    assert vars(cli_google_runtime)["load_credentials"] is google_auth.load_credentials
+    assert vars(cli_google_runtime)["default_transport"] is google_auth.session_transport
+    assert vars(cli_google_runtime)["enforce_billing"] is google_project.enforce_billing
+    assert vars(cli_google_runtime)["bigquery"] is google_bigquery
+    assert vars(cli_google_runtime)["firestore"] is google_firestore
 
 
 def test_the_document_contract_and_table_are_core_s() -> None:
