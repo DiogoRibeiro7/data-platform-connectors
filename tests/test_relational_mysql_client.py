@@ -108,6 +108,11 @@ def _events(connection: FakeConnection) -> list[str]:
         ("EXPLAIN ANALYZE SELECT * FROM t", True),
         ("EXPLAIN ANALYZE DELETE FROM t", False),
         ("EXPLAIN DELETE FROM t", False),
+        # Any whitespace separates words, not only spaces.
+        ("EXPLAIN\tANALYZE\tDELETE\tFROM\tt", False),
+        ("EXPLAIN\nDELETE\nFROM\nt", False),
+        ("EXPLAIN\tSELECT\t1", True),
+        ("DESCRIBE\tt", True),
         ("DESCRIBE t", True),
         ("INSERT INTO t VALUES (1)", False),
         ("SELECT 1; DROP TABLE t", False),
