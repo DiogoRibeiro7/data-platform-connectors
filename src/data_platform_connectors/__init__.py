@@ -8,7 +8,19 @@ driver.
 
 * :mod:`~data_platform_connectors.object_storage` - the local filesystem and S3-compatible
   object stores, explicit S3 selection, least-privilege storage roles and the Cloudflare R2
-  rules (``s3`` extra for the S3 client).
+  rules (``s3`` extra for the S3 client);
+* :mod:`~data_platform_connectors.relational` - TiDB settings (``relational.tidb.settings``)
+  and Neon PostgreSQL URLs (``relational.postgresql.neon``);
+* :mod:`~data_platform_connectors.document` - MongoDB settings
+  (``document.mongodb.settings``);
+* :mod:`~data_platform_connectors.analytical` - MotherDuck settings
+  (``analytical.motherduck.settings``);
+* :mod:`~data_platform_connectors.google` - Google Cloud project, BigQuery, Firestore and
+  federation settings (``google.settings``);
+* :mod:`~data_platform_connectors.vector` - provider-neutral vector validation, exact
+  distances and deterministic synthetic vectors.
+
+The settings modules validate configuration without connecting and need no extra.
 """
 
 __version__ = "0.1.0"

@@ -10,8 +10,9 @@ there unmodified.
   from DiogoRibeiro7/refactor/parquet-row-reader", 2026-12-07)
 - Licence: MIT, with the source repository's copyright notice ([LICENSE](LICENSE))
 - Depends on: `data-platform-core` `v0.1.0`. The lab modules this code imports from
-  (`config/environment.py`, `config/errors.py`, `config/secrets.py`, `config/dotenv.py`) are
-  identical at the source commit to their core copies, apart from the package name.
+  (`config/environment.py`, `config/errors.py`, `config/secrets.py`, `config/dotenv.py`,
+  `config/hosts.py`) are identical at the source commit to their core copies, apart from the
+  package name.
 
 Treatments:
 
@@ -33,14 +34,20 @@ Import mapping, applied in every copied file:
 | `data_platform_lab.storage.config` | `data_platform_connectors.object_storage.selection` |
 | `data_platform_lab.config.object_storage` | `data_platform_connectors.object_storage.roles` |
 | `data_platform_lab.config.cloudflare` | `data_platform_connectors.object_storage.r2`, imported as `cloudflare` so the code that uses it is unchanged |
-| `data_platform_lab.config.environment`, `.config.errors`, `.config.secrets` | `data_platform_core.config.environment`, `.config.errors`, `.config.secrets` |
+| `data_platform_lab.config.tidb` | `data_platform_connectors.relational.tidb.settings` |
+| `data_platform_lab.config.neon` | `data_platform_connectors.relational.postgresql.neon` |
+| `data_platform_lab.config.mongodb` | `data_platform_connectors.document.mongodb.settings` |
+| `data_platform_lab.config.motherduck` | `data_platform_connectors.analytical.motherduck.settings` |
+| `data_platform_lab.config.gcp` | `data_platform_connectors.google.settings` |
+| `data_platform_lab.vector` | `data_platform_connectors.vector` |
+| `data_platform_lab.config.environment`, `.config.errors`, `.config.secrets`, `.config.dotenv`, `.config.hosts` | `data_platform_core.config.environment`, `.config.errors`, `.config.secrets`, `.config.dotenv`, `.config.hosts` |
 | `data_platform_lab.storage` (`BlobStore`, `StorageKeyError`, `StoredObject`) | `data_platform_core.storage.store`, re-exported by `object_storage.local` |
 
 ## Package: `src/data_platform_connectors`
 
 | File here | Original path at the source commit | Treatment |
 |---|---|---|
-| `__init__.py` | - | new: package docstring and `__version__` |
+| `__init__.py` | - | new: package docstring (which lists the categories) and `__version__` |
 | `py.typed` | - | new: PEP 561 marker |
 | `object_storage/__init__.py` | - | new: docstring only; it imports none of its modules (the lab's `storage/__init__.py` imports the S3 adapter and stays in the lab) |
 | `object_storage/local.py` | `python/src/data_platform_lab/storage/local.py` | slice: lines 1-4 and 6 (docstring, `from __future__`, the `pathlib` import) and 39-128 (`normalize_key`, `LocalBlobStore`), unchanged. Left out: lines 5 and 7 (`dataclasses` and `typing` imports) and 9-36 (`StorageKeyError`, `StoredObject`, `BlobStore`), which core 0.1.0 holds as `data_platform_core.storage.store`. Added: one comment line and the three explicit re-exports `from data_platform_core.storage.store import X as X`, so the classes are core's own |
@@ -48,6 +55,13 @@ Import mapping, applied in every copied file:
 | `object_storage/selection.py` | `python/src/data_platform_lab/storage/config.py` | copied |
 | `object_storage/roles.py` | `python/src/data_platform_lab/config/object_storage.py` | copied (`r2` imported as `cloudflare`; core imports grouped before connectors imports). `ROLES` and `CURATED_PREFIX` describe the lab's curated archive layout and are kept as they are |
 | `object_storage/r2.py` | `python/src/data_platform_lab/config/cloudflare.py` | adapted: the docstring's permission-boundary paragraph (lines 11-15) is reworded to name no bucket and no longer points to the lab's `docs/configuration.md`; the code (lines 18-82) is unchanged |
+| `relational/__init__.py`, `relational/postgresql/__init__.py`, `relational/tidb/__init__.py`, `document/__init__.py`, `document/mongodb/__init__.py`, `analytical/__init__.py`, `analytical/motherduck/__init__.py`, `google/__init__.py` | - | new: a one-line docstring each, nothing else (the lab's `tidb`, `mongodb`, `motherduck` and `gcp` package `__init__` files stay in the lab) |
+| `relational/tidb/settings.py` | `python/src/data_platform_lab/config/tidb.py` | adapted. **`DEFAULT_DATABASE` (line 33) is `None` instead of `"data_platform_lab"`**, and gains a docstring: with no default, an unset `TIDB_DATABASE` is appended to `missing`, like every other required setting (lines 177-179 gain that branch before the unchanged validation), and the final `assert` (line 217) also checks the database. The module docstring adds one sentence saying `TIDB_DATABASE` is required unless `DEFAULT_DATABASE` is set. `DEFAULT_DATABASE` is still read at call time, so the lab can set its own value. Every other line, error message and module global is unchanged, including the `is_loopback as is_loopback` re-export |
+| `relational/postgresql/neon.py` | `python/src/data_platform_lab/config/neon.py` | adapted: the docstring sentence that named the lab's ONS publication and dataset-service CLIs (line 3) is reworded; the code (lines 7-37) is unchanged |
+| `document/mongodb/settings.py` | `python/src/data_platform_lab/config/mongodb.py` | copied. The `appname` fallback `"data-platform-lab"` (line 137) is kept deliberately: the lab's tests and the client metadata Atlas has recorded depend on it |
+| `analytical/motherduck/settings.py` | `python/src/data_platform_lab/config/motherduck.py` | copied. The `custom_user_agent` `"data-platform-lab"` (line 88) is kept deliberately: the lab's tests and the user agent MotherDuck has recorded depend on it |
+| `google/settings.py` | `python/src/data_platform_lab/config/gcp.py` | copied |
+| `vector.py` | `python/src/data_platform_lab/vector.py` | adapted: the docstring's example (line 5) cross-referenced the lab's TiDB vector module by its lab path; it now says "the TiDB vector module". The code (lines 8-92) is unchanged, including the default seed `"dpl"` |
 
 ## Tests: `tests`
 
@@ -58,9 +72,16 @@ Import mapping, applied in every copied file:
 | `test_object_storage_roles.py` | `python/tests/test_config_object_storage.py` | adapted: imports rewritten as in the mapping above (`r2` imported as `cloudflare`); the two `from_boto3` patch targets now name `data_platform_connectors.object_storage.s3`; neutral fixtures replace the lab's real bucket names (`example-curated` at lines 32, 47, 149, 198 and 221; `example-mirror` at line 84). Nothing else changed |
 | `test_object_storage_selection.py` | `python/tests/test_ons_pay_s3_storage.py`, `python/tests/test_registry_fetch.py` | adapted and new: `test_invalid_location_configuration_is_rejected_without_echoing_values` is lines 217-245 of the first file, with the `SECRET` placeholder of line 38 of the second, plus two assertions (the exact message, and that the original error is suppressed); the argument, opening and valid-location tests are new (the rest of that file tests a lab pipeline) |
 | `test_object_storage_s3_client.py` | - | new: the arguments `from_boto3` passes to `botocore.config.Config` and `boto3.client`, and a real client built offline when the `s3` extra is installed |
-| `test_lab_compatibility.py` | - | new: byte-equality with the lab. Expected values were computed by running the lab's code at the source commit (a `git archive` export of `python/src`, with DataExcept 1.2.0) on Python 3.11, 3.12, 3.13 and 3.14, which agreed, and frozen: `normalize_key` on 39 inputs, `S3BlobStore` key prefixes, `_remote_key` and `_location`, the `LocalBlobStore` files, directories, temporary names and listings, `S3Storage.to_dict()` and its job-file serialization, and the `describe()` and `describe_roles()` reports |
-| `test_dependency_boundary.py` | - | new, after core's: standard library, core and DataExcept everywhere; `boto3` and `botocore` only in `object_storage.s3`; the lab, the higher layers, the deployment package and relative imports refused |
-| `test_package.py` | - | new, after core's: version, distribution requirements, every module imports with and without `boto3`, no driver loaded at import, `__init__` modules import nothing, the contract classes are core's |
+| `test_relational_tidb_settings.py` | `python/tests/test_config_tidb.py` | adapted: imports rewritten (the `settings` module is also imported, to patch `DEFAULT_DATABASE`); neutral fixtures (`example-region-1` for the region at lines 21, 76 and 159; `example_db` for the database at lines 45 and 72). `test_defaults_without_port_or_database` (lines 152-155) asserted the lab's default database; it now sets a module default and asserts that one is used and has no source. New: without a default the database is missing (with the unchanged message), nothing set names it between the host and the credentials, a configured database wins over a module default, and a module default is validated like the setting |
+| `test_relational_postgresql_neon.py` | `python/tests/test_config_neon.py` | slice: lines 15-24 (`SECRET`, `test_reads_only_database_urls`) copied; the parametrised error test (lines 27-46) keeps its cases and its `neon_connection_urls` half, renamed, plus two assertions (a `ValueError`, context suppressed). Left out, staying with the lab's serving CLIs: the `publish_cli` comparison and `test_service_cli_rejects_an_unreadable_file_without_connecting` (lines 49-56), and their imports. The module docstring is reworded |
+| `test_document_mongodb_settings.py` | `python/tests/test_config_mongodb.py` | adapted: imports rewritten; neutral fixtures: the host `example-cluster.ab12cd.mongodb.net` (line 19), the cluster `example-cluster` (lines 40, 77 and 195) and the database `example_db` (lines 42, 75, 92, 93 and 171). Nothing else changed |
+| `test_analytical_motherduck_settings.py` | `python/tests/test_config_motherduck.py` | adapted: imports rewritten; the database `example_db` replaces the lab's name in all 15 places (lines 26, 55, 71-72, 103, 122-123, 129, 135, 138, 141-144 and 156). Nothing else changed |
+| `test_google_settings.py` | `python/tests/test_config_gcp.py` | adapted: imports rewritten; the expectations follow the neutral fixtures of `gcp_fakes.py` (lines 34, 36, 38 and 66); the other project's service account (line 126) and the personal e-mail example (line 130) are neutral addresses. Nothing else changed |
+| `gcp_fakes.py` | `python/tests/gcp_fakes.py` | slice: lines 17-35 (the identifiers and `ENVIRON`) with obviously fake values for the project ID, project number, service account, workload identity pool and provider, the BigQuery dataset and both locations; a new docstring. Left out: `TOKEN` (line 16) and the Google client stand-ins (lines 38 onwards), which come with the Google adapters |
+| `test_vector.py` | `python/tests/test_tidb_vector.py` | slice and new: `test_distances_and_exact_ranking` (lines 51-63) copied; `test_synthetic_vectors_are_deterministic_and_float32_exact` (lines 33-41) checks float32 exactness with a local `struct` round trip instead of TiDB's `float32`; `test_invalid_vectors_are_rejected` (lines 21-24) calls `validate` instead of TiDB's `vector_literal`. New: valid vectors, dimension and count bounds, the all-zero draw fallback and distance dispatch. The literal and SQL tests stay with the lab's `tidb/vector.py` |
+| `test_lab_compatibility.py` | - | new: byte-equality with the lab. Expected values were computed by running the lab's code at the source commit (a `git archive` export of `python/src`, with DataExcept 1.2.0) on Python 3.11, 3.12, 3.13 and 3.14, which agreed, and frozen: `normalize_key` on 39 inputs, `S3BlobStore` key prefixes, `_remote_key` and `_location`, the `LocalBlobStore` files, directories, temporary names and listings, `S3Storage.to_dict()` and its job-file serialization, and the `describe()` and `describe_roles()` reports. Extended for the provider settings and vector helpers by running the shared case code (pasted verbatim into the test) against the lab's modules: every settings `describe()` and `ConfigurationError.describe()` for representative environments (TiDB, MongoDB, the Atlas API, MotherDuck, Google Cloud), files-and-override layering, the MongoDB `client_options()` and URI (password replaced by a placeholder), the MotherDuck URIs and connection config (token replaced), token expiry, Neon URL selection and errors, `synthetic_vectors` (values and SHA-256 digests), validation errors, cosine and L2 distances, and `nearest` rankings and ties. The TiDB cases without `TIDB_DATABASE` are compared in lab mode, with `DEFAULT_DATABASE` set to the lab's value, and separately shown to report the database missing with the public default |
+| `test_dependency_boundary.py` | - | new, after core's: standard library, core and DataExcept everywhere; `boto3` and `botocore` only in `object_storage.s3`; the settings modules and `vector` import the standard library and core only; the lab, the higher layers, the deployment package and relative imports refused |
+| `test_package.py` | - | new, after core's: version, distribution requirements, every module imports with and without `boto3` and with no driver at all, no driver loaded at import, `__init__` modules import nothing, the contract classes are core's |
 
 ## Repository files
 

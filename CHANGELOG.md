@@ -3,6 +3,40 @@
 All notable changes to this package are recorded here. Versions follow semantic versioning; before
 1.0, a breaking change needs a new minor version.
 
+## [Unreleased]
+
+Provider settings and vector helpers, extracted from `data-platform-lab` at the same commit,
+`d8ad4d5172dd04691b3c634fe0d9690c249b4dc3` (see [PROVENANCE.md](PROVENANCE.md)). No new
+dependency or extra.
+
+### Added
+
+- `relational.tidb.settings`: TiDB Cloud Starter settings, one identity per role, mandatory
+  verified TLS for remote hosts.
+- `relational.postgresql.neon`: `neon_connection_urls` and `NeonEnvironmentError`.
+- `document.mongodb.settings`: MongoDB connection settings, `client_options()` and the Atlas
+  Administration API settings.
+- `analytical.motherduck.settings`: MotherDuck token, target, `md:` URIs and token expiry.
+- `google.settings`: Google Cloud project, BigQuery, Firestore, federation and inactive-service
+  settings, and credential-like names in `.env.gcp`.
+- `vector`: vector validation, exact cosine and L2 distances, exact nearest neighbours and
+  deterministic synthetic vectors.
+- Byte-equality tests frozen from the lab for every settings report and error, the connection
+  options, Neon URL selection, synthetic vectors, distances and rankings; the dependency boundary
+  test now also requires these modules to import the standard library and core only.
+
+### Differs from data-platform-lab
+
+- **TiDB has no default database.** `relational.tidb.settings.DEFAULT_DATABASE` is `None`
+  (the lab's is its own database name), so an unset `TIDB_DATABASE` is reported as missing.
+  `DEFAULT_DATABASE` is still a module global read on every call, so the lab can set its own
+  value and keep its behaviour byte for byte.
+
+### Kept from data-platform-lab
+
+- The MongoDB `appname` fallback and the MotherDuck `custom_user_agent` are still
+  `data-platform-lab` in 0.1.x; the lab's tests and recorded client metadata depend on them.
+
 ## [0.1.0] - unreleased
 
 First version, extracted from `data-platform-lab` at commit

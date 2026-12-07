@@ -29,6 +29,18 @@ MODULES = sorted(
 )
 PACKAGE_ROOT = Path(data_platform_connectors.__file__ or "").parent
 MISSING_BOTO3 = "boto3 is required for the S3 infrastructure adapter"
+DRIVERS = (
+    "boto3",
+    "botocore",
+    "s3transfer",
+    "psycopg",
+    "pymysql",
+    "pymongo",
+    "duckdb",
+    "pyarrow",
+    "google",
+)
+"""Drivers and SDKs that connectors use, or are planned to use, only as optional extras."""
 
 
 def _run(script: str) -> subprocess.CompletedProcess[str]:
@@ -65,12 +77,26 @@ def test_every_module_imports(name: str) -> None:
 def test_importing_every_module_loads_no_driver() -> None:
     """Drivers are imported on first use, never at module import, even when installed."""
     result = _run(
-        """
+        f"""
         import importlib, sys
         for name in sys.argv[1:]:
             importlib.import_module(name)
-        loaded = {name.split(".")[0] for name in sys.modules}
-        assert not loaded & {"boto3", "botocore", "s3transfer"}, sorted(loaded)
+        loaded = {{name.split(".")[0] for name in sys.modules}}
+        assert not loaded & set({DRIVERS!r}), sorted(loaded)
+        """
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_every_module_imports_without_any_driver() -> None:
+    """With no extra installed at all, every module still imports."""
+    result = _run(
+        f"""
+        import importlib, sys
+        for driver in {DRIVERS!r}:
+            sys.modules[driver] = None  # as if no extra were installed
+        for name in sys.argv[1:]:
+            importlib.import_module(name)
         """
     )
     assert result.returncode == 0, result.stderr
