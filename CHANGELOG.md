@@ -7,8 +7,10 @@ All notable changes to this package are recorded here. Versions follow semantic 
 
 First version, extracted from `data-platform-lab` at commit
 `d8ad4d5172dd04691b3c634fe0d9690c249b4dc3` (see [PROVENANCE.md](PROVENANCE.md)). Requires
-`data-platform-core` 0.1.0 and DataExcept 1.2.0. Each driver is an optional extra (`s3`,
-`kafka`, `postgresql`); the settings modules and the vector helpers need none.
+`data-platform-core` 0.2.0 and DataExcept 1.2.0. The code uses only modules core already had
+in 0.1.0; it pins 0.2.0 so that it installs next to the current core, because two Git tags of
+one package cannot be installed together. Each driver is an optional extra (`s3`, `kafka`,
+`postgresql`); the settings modules and the vector helpers need none.
 
 ### Added
 

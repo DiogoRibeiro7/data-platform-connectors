@@ -70,7 +70,7 @@ def test_version_matches_the_distribution() -> None:
 def test_the_distribution_requires_core_and_dataexcept_and_offers_the_s3_extra() -> None:
     requirements = importlib.metadata.requires("data-platform-connectors") or []
     core = [item for item in requirements if item.startswith("data-platform-core")]
-    assert core and "data-platform-core.git@v0.1.0" in core[0]
+    assert core and "data-platform-core.git@v0.2.0" in core[0]
     assert any(
         item.lower().startswith("dataexcept") and "extra" not in item for item in requirements
     )

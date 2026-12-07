@@ -187,7 +187,7 @@ tests = ["async-timeout", "attrs", "attrs (>=21.2.0)", "authlib (>=1.0.0)", "avr
 
 [[package]]
 name = "data-platform-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared contracts for the data platform: configuration, validation, run metadata and storage protocols."
 optional = false
 python-versions = ">=3.11,<3.15"
@@ -201,8 +201,8 @@ manifest = ["DataExcept (==1.2.0)"]
 [package.source]
 type = "git"
 url = "https://github.com/DiogoRibeiro7/data-platform-core.git"
-reference = "v0.1.0"
-resolved_reference = "aca511f1e049b46e50eb5b87b72e4adefc8b40cf"
+reference = "v0.2.0"
+resolved_reference = "c10ae7174bfaf6cacd7b73abdcecbe30e2725576"
 
 [[package]]
 name = "dataexcept"
@@ -776,4 +776,4 @@ s3 = ["boto3"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.15"
-content-hash = "ec0de71ae0d79c34f97ff9ff4af26d229ce7ef087321b16b0000b709d26e4242"
+content-hash = "d73f0d69835dbbbd7d937665a999941b218a343db9972d88590b522401b2a839"

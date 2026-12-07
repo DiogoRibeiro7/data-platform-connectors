@@ -9,11 +9,11 @@ there unmodified.
 - Source commit: `d8ad4d5172dd04691b3c634fe0d9690c249b4dc3` (`main`, "Merge pull request #180
   from DiogoRibeiro7/refactor/parquet-row-reader", 2026-12-07)
 - Licence: MIT, with the source repository's copyright notice ([LICENSE](LICENSE))
-- Depends on: `data-platform-core` `v0.1.0`. The lab modules this code imports from
-  (`config/environment.py`, `config/errors.py`, `config/secrets.py`, `config/dotenv.py`,
-  `config/hosts.py`, `broker/store.py`, `metadata/store.py`, `observability/__init__.py`,
-  `observability/tracker.py`) are identical at the source commit to their core copies, apart
-  from the package name.
+- Depends on: `data-platform-core` `v0.2.0`, whose 0.1.0 modules are unchanged. The lab modules
+  this code imports from (`config/environment.py`, `config/errors.py`, `config/secrets.py`,
+  `config/dotenv.py`, `config/hosts.py`, `broker/store.py`, `metadata/store.py`,
+  `observability/__init__.py`, `observability/tracker.py`) are identical at the source commit to
+  their core copies, apart from the package name.
 
 Treatments:
 
