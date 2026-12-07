@@ -16,8 +16,10 @@ driver.
   ``mysql`` extra for PyMySQL), Neon PostgreSQL URLs (``relational.postgresql.neon``) and the
   PostgreSQL run-metadata store (``relational.postgresql.run_metadata``, ``postgresql`` extra
   for psycopg);
-* :mod:`~data_platform_connectors.document` - MongoDB settings
-  (``document.mongodb.settings``);
+* :mod:`~data_platform_connectors.document` - store-independent document publication
+  (``document.publication``), MongoDB settings (``document.mongodb.settings``), the MongoDB
+  document store (``document.mongodb.store``, ``mongodb`` extra for PyMongo) and the Atlas
+  Administration API client (``document.mongodb.atlas``);
 * :mod:`~data_platform_connectors.analytical` - MotherDuck settings
   (``analytical.motherduck.settings``);
 * :mod:`~data_platform_connectors.google` - Google Cloud project, BigQuery, Firestore and

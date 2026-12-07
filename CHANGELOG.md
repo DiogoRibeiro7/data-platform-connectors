@@ -12,12 +12,14 @@ All notable changes to this package are recorded here. Versions follow semantic 
   a statement was checked as if nothing followed the first word, so `EXPLAIN	DELETE	FROM	t`
   and its `ANALYZE` form were accepted as reads. The same fix is in data-platform-lab.
 
-The provider registry and the documented provider profiles, and the lab's Parquet row reader
-and MySQL-protocol client and publication, extracted from `data-platform-lab` at the same source
-commit (see [PROVENANCE.md](PROVENANCE.md)). They use `data_platform_core.config.extensions` and
-core's table contract (`data_platform_core.tables`), both new in core 0.2.0, which this package
-already requires. Core's `tables` is identical to the lab's module at that commit, so the
-publication's `PublicationError` is core's.
+The provider registry and the documented provider profiles, the lab's Parquet row reader and
+MySQL-protocol client and publication, and its document publication, MongoDB document store and
+Atlas Administration API client, extracted from `data-platform-lab` at the same source commit
+(see [PROVENANCE.md](PROVENANCE.md)). They use `data_platform_core.config.extensions`, core's
+table contract (`data_platform_core.tables`) and its document contract
+(`data_platform_core.documents.contracts`), all new in core 0.2.0, which this package already
+requires. Core's `tables` and `documents.contracts` are identical to the lab's modules at that
+commit, so both publications' `PublicationError` is core's.
 
 ### Added
 
@@ -55,10 +57,27 @@ publication's `PublicationError` is core's.
   publication's table and ledger names, DDL, inserts, content hashes, plans, receipts and
   refusals against an in-memory database, and the rows `read_parquet_rows` returns from small
   Parquet files written by pyarrow.
-- The dependency boundary test covers `providers` (the standard library and core only) and allows
-  `pyarrow` only in `parquet` and `pymysql` only in `relational.mysql.client`;
-  `relational.mysql.types` and `relational.mysql.publication` import no driver. CI imports every
-  module from the wheel with each of the `parquet` and `mysql` extras too.
+- Document publication (`data_platform_connectors.document.publication`): `DocumentPlan`,
+  `publish`, `verify`, `DocumentReceipt`, the `DocumentSink` protocol, `LEDGER` and
+  `Document`.
+- MongoDB (`data_platform_connectors.document.mongodb`):
+  - `store`: `MongoDocumentStore`, the PyMongo document sink, behind the new `mongodb`
+    extra (`pymongo >=4.10,<5.0`, the lab's constraint), with `MongoStoreError`, `sanitise`,
+    `guard` and `load_driver`;
+  - `atlas`: `AtlasApi`, the Atlas Administration API client over `urllib` (no extra), with
+    `AtlasApiError`, `ClusterTier`, `parse_cluster`, `runner_address`, `require_free_tier`
+    and `TierRejected`.
+- Byte-equality tests frozen from the lab
+  ([`tests/test_lab_compatibility_documents.py`](tests/test_lab_compatibility_documents.py)):
+  collection names, document identifiers, content hashes and ledger entries, every call the
+  store makes on PyMongo and every request the Atlas client sends, with every outcome and
+  error message.
+- The dependency boundary test covers `providers` and `document.publication` (the standard
+  library and core only) and allows `pyarrow` only in `parquet`, `pymysql` only in
+  `relational.mysql.client` and `pymongo` only in `document.mongodb.store`;
+  `relational.mysql.types`, `relational.mysql.publication` and `document.mongodb.atlas` import
+  no driver. CI imports every module from the wheel with each of the `parquet`, `mysql` and
+  `mongodb` extras too.
 
 ### Kept from data-platform-lab
 
@@ -72,6 +91,11 @@ publication's `PublicationError` is core's.
 - The client takes its database from `TidbSettings`; with this package's TiDB settings there is
   no default database (see 0.1.0), so `TIDB_DATABASE` must be set unless the caller sets
   `relational.tidb.settings.DEFAULT_DATABASE`.
+- Without PyMongo, `MongoDocumentStore` raises its own sanitised `MongoStoreError`
+  ("connect failed: PyMongo is not installed (poetry install --extras mongodb)."), not a
+  `DependencyError`.
+- The Atlas access-list comment `data-platform-lab CI runner (temporary)`
+  (`document.mongodb.atlas.COMMENT`).
 
 ## [0.1.0] - 2026-12-07
 

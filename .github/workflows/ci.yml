@@ -140,11 +140,14 @@ jobs:
           drivers = {
               "boto3", "botocore", "confluent_kafka", "psycopg", "psycopg_binary", "pyarrow", "pymysql"
           }
+          drivers |= {"pymongo", "bson", "gridfs"}  # the mongodb extra
           assert not loaded & drivers, "a module imported a driver eagerly"
 
           from dataexcept import DatabaseConnectionError, DependencyError
 
           from data_platform_connectors import parquet
+          from data_platform_connectors.document.mongodb import store as mongodb_store
+          from data_platform_connectors.document.mongodb.settings import resolve_mongodb
           from data_platform_connectors.object_storage.s3 import S3BlobStore
           from data_platform_connectors.object_storage.selection import S3Storage
           from data_platform_connectors.relational.mysql import client as mysql_client
@@ -268,6 +271,33 @@ jobs:
               else:
                   raise SystemExit("connected without the mysql extra")
 
+          local_mongodb = resolve_mongodb(
+              environ={"MONGODB_URI": "mongodb://localhost:27017/", "MONGODB_DATABASE": "example_db"}
+          )
+          if extra == "mongodb":
+              # Real PyMongo accepts the store's client arguments; connect=False, so no network.
+              import functools
+              import types
+
+              import pymongo
+
+              offline = types.SimpleNamespace(
+                  MongoClient=functools.partial(pymongo.MongoClient, connect=False),
+                  ReplaceOne=pymongo.ReplaceOne,
+              )
+              with mongodb_store.MongoDocumentStore(local_mongodb, driver=offline) as store:
+                  assert store.client.options.pool_options.max_pool_size == 10
+                  assert store.database.name == "example_db", store.database.name
+          else:
+              # As in data-platform-lab, a sanitised MongoStoreError: not a DependencyError.
+              assert importlib.util.find_spec("pymongo") is None
+              try:
+                  mongodb_store.MongoDocumentStore(local_mongodb).ping()
+              except mongodb_store.MongoStoreError as error:
+                  assert "PyMongo is not installed" in str(error), str(error)
+              else:
+                  raise SystemExit("connected without the mongodb extra")
+
           installed = {d.metadata["Name"].lower() for d in importlib.metadata.distributions()}
           third_party = installed - {"data-platform-connectors", "pip", "setuptools", "wheel"}
           required = {"data-platform-core", "dataexcept"}
@@ -277,6 +307,7 @@ jobs:
               "postgresql": {"psycopg", "psycopg-binary"},
               "parquet": {"pyarrow"},
               "mysql": {"pymysql"},
+              "mongodb": {"pymongo", "dnspython"},
           }
           if extra == "plain":
               assert third_party == required, f"unexpected distributions: {sorted(third_party)}"
@@ -328,6 +359,13 @@ jobs:
           "$RUNNER_TEMP/mysql/bin/python" -m pip install --quiet "$(ls dist/*.whl)[mysql]"
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/mysql/bin/python" -I import_check.py mysql
+
+      - name: Install the wheel with the mongodb extra and import every module
+        run: |
+          python -m venv "$RUNNER_TEMP/mongodb"
+          "$RUNNER_TEMP/mongodb/bin/python" -m pip install --quiet "$(ls dist/*.whl)[mongodb]"
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/mongodb/bin/python" -I import_check.py mongodb
 
       - name: Upload the distributions
         if: matrix.python-version == '3.11'
