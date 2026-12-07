@@ -24,7 +24,7 @@ from data_platform_connectors.google.firestore import (
 )
 from data_platform_connectors.google.settings import resolve_firestore
 
-PARQUET = "0c70515b85fc1d1535afeeae452cc4f67bf649c73b93c942c63453b085e7d1a4"
+PARQUET = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
 
 
 def _adapter(
