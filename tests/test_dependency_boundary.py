@@ -26,7 +26,13 @@ OPTIONAL_IMPORTS = {
     "botocore": frozenset({f"{PACKAGE}.object_storage.s3"}),
     "confluent_kafka": frozenset({f"{PACKAGE}.streaming.kafka"}),
     "psycopg": frozenset({f"{PACKAGE}.relational.postgresql.run_metadata"}),
-    "pyarrow": frozenset({f"{PACKAGE}.parquet", f"{PACKAGE}.analytical.motherduck.publication"}),
+    "pyarrow": frozenset(
+        {
+            f"{PACKAGE}.parquet",
+            f"{PACKAGE}.analytical.motherduck.publication",
+            f"{PACKAGE}.analytical.motherduck.capabilities",
+        }
+    ),
     "pymysql": frozenset({f"{PACKAGE}.relational.mysql.client"}),
     "pymongo": frozenset({f"{PACKAGE}.document.mongodb.store"}),
     "duckdb": frozenset({f"{PACKAGE}.analytical.engine"}),
@@ -147,6 +153,8 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.analytical.engine",
         f"{PACKAGE}.analytical.motherduck.account",
         f"{PACKAGE}.analytical.motherduck.publication",
+        f"{PACKAGE}.analytical.motherduck.capabilities",
+        f"{PACKAGE}.analytical.motherduck.quota",
         f"{PACKAGE}.google",
         f"{PACKAGE}.google.auth",
         f"{PACKAGE}.google.bigquery",
@@ -401,6 +409,7 @@ def test_the_check_allows_each_driver_in_its_own_module(driver: str, module: str
     [
         (("analytical", "engine.py"), "duckdb"),
         (("analytical", "motherduck", "publication.py"), "pyarrow"),
+        (("analytical", "motherduck", "capabilities.py"), "pyarrow"),
     ],
 )
 def test_the_scan_sees_the_dynamic_duckdb_and_pyarrow_imports(
@@ -416,11 +425,14 @@ def test_the_scan_sees_the_dynamic_duckdb_and_pyarrow_imports(
     [
         ("import duckdb\n", f"{PACKAGE}.analytical.motherduck.account"),
         ("import duckdb\n", f"{PACKAGE}.analytical.motherduck.publication"),
+        ("import duckdb\n", f"{PACKAGE}.analytical.motherduck.capabilities"),
+        ("from duckdb import connect\n", f"{PACKAGE}.analytical.motherduck.quota"),
         ("import importlib\nimportlib.import_module('duckdb')\n", f"{PACKAGE}.analytical"),
         ("from duckdb import connect\n", f"{PACKAGE}.analytical.motherduck.settings"),
         ("import duckdb\n", f"{PACKAGE}.relational.postgresql.run_metadata"),
         ("import pyarrow\n", f"{PACKAGE}.analytical.engine"),
         ("import pyarrow\n", f"{PACKAGE}.analytical.motherduck.account"),
+        ("import pyarrow\n", f"{PACKAGE}.analytical.motherduck.quota"),
         ("def f():\n    import pyarrow\n", f"{PACKAGE}.analytical.motherduck"),
         ("from pyarrow import parquet\n", f"{PACKAGE}.object_storage.s3"),
     ],
@@ -441,6 +453,7 @@ def test_the_check_allows_duckdb_and_pyarrow_in_their_own_modules() -> None:
     )
     assert violations(engine, f"{PACKAGE}.analytical.engine") == []
     assert violations(publication, f"{PACKAGE}.analytical.motherduck.publication") == []
+    assert violations(publication, f"{PACKAGE}.analytical.motherduck.capabilities") == []
 
 
 def _google_imports(source: str) -> set[str]:

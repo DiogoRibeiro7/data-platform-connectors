@@ -27,6 +27,9 @@ commit, so every publication's `PublicationError` is core's.
 The Cloud Storage and Pub/Sub adapters implement core's `BlobStore` and `EventBroker`.
 The TiDB vector, identity, capability and quota modules come from the same source commit too,
 with only their imports changed; they need no new extra.
+The MotherDuck capability probes and quota figures come from the same source commit as well,
+with only their imports changed and the seed of their probe vectors made a module global
+(below); they need no new extra.
 
 ### Added
 
@@ -109,7 +112,18 @@ with only their imports changed; they need no new extra.
   - `motherduck.account`: the account behind a token, its organisation match, and the gate that
     refuses another account's token and hosted writes on any plan but Lite;
   - `motherduck.publication`: reconciled publication of one pinned table to a content-addressed
-    table, accepted in the `dpl_publications` ledger.
+    table, accepted in the `dpl_publications` ledger;
+  - `motherduck.capabilities`: `discover`, which runs the capability probes (server catalogue,
+    the local policy's guard and SaaS-mode isolation, a JSON column, rollback and commit, a
+    grouped aggregate, a local-to-remote join, vector storage and cosine similarity) through
+    one remote and one hybrid engine and then drops the `dpl_probe_*` tables; `Probes`,
+    `ProbeResult`, and `CapabilityReport`, whose `describe()` looks `motherduck` up in the
+    provider registry; `VECTOR_SEED`, the seed of the probe vectors. The join probe needs the
+    `motherduck` extra;
+  - `motherduck.quota`: `measure`, the storage (a lower bound) and compute (estimated) figures
+    SQL exposes as core `Measurement`s, with users and service accounts unknown, and
+    `activity`, this month's query count, execution time and transfer (observed, not
+    metered).
 - The extras `duckdb` (`duckdb >=2.0.1,<3.0`, the lab's constraint) and `motherduck` (`duckdb`
   and `pyarrow`, under the `parquet` extra's constraint).
 - Byte-equality tests frozen from the lab
@@ -120,6 +134,24 @@ with only their imports changed; they need no new extra.
 - The dependency boundary test allows `duckdb` only in `analytical.engine`, and `pyarrow` in
   `analytical.motherduck.publication` as well as `parquet`. CI imports every module from the
   wheel with each of the `duckdb` and `motherduck` extras too.
+- Byte-equality tests frozen from the lab for the MotherDuck capability probes and quota
+  figures
+  ([`tests/test_lab_compatibility_motherduck.py`](tests/test_lab_compatibility_motherduck.py)),
+  in 70 cases with the lab's seed and 2 with the default: every statement and parameter of each
+  probe, of `discover` and of the cleanup, against a recording engine with scripted refusals,
+  failures and mismatches, every probe result and outcome, the reports with the registry
+  holding the documented profile, a deployment's verified provider, nothing, or another
+  provider only, the probe vectors, and the quota queries, `Measurement`s and activity.
+- New tests for the MotherDuck capability probes and quota figures against an in-memory
+  DuckDB playing MotherDuck (`tests/test_analytical_motherduck_capabilities.py` and
+  `tests/test_analytical_motherduck_quota.py`): the lab tests these modules only through its
+  `motherduck` command, whose tests stay in the lab. They cover every probe verified and the
+  tables dropped, failed probes, the seed, reports with the documented profile, a deployment's
+  provider or nothing registered, and quota figures assessed against the documented quotas.
+- The dependency boundary test allows `pyarrow` in `analytical.motherduck.capabilities` too,
+  and covers `analytical.motherduck.quota`, which imports no driver; the package test checks
+  that both use core's provider model, the registry's `provider` and the MotherDuck
+  settings' `PROVIDER_ID`, and that only the join probe needs pyarrow.
 - Google Cloud (`data_platform_connectors.google`):
   - `errors`: `GcpError`, `GcpPolicyError` and the sanitisation of Google failures; needs no
     extra;
@@ -185,6 +217,13 @@ with only their imports changed; they need no new extra.
   the lab sets its own value at start-up and keeps its probe vectors, and every call and report,
   byte for byte. Under another seed no frozen probe passes, fails or is skipped differently; the
   overlap with exact search that the Vector Search probe reports can differ.
+- **The MotherDuck probe vectors have a neutral seed.**
+  `analytical.motherduck.capabilities.VECTOR_SEED` is `"dpl-probe"` (the lab hard-coded
+  `"dpl-motherduck"`, which names its deployment). It is a module global read on every run, so
+  the lab sets `VECTOR_SEED = "dpl-motherduck"` at its root, as it sets the TiDB
+  `DEFAULT_DATABASE`, and keeps its probe vectors, and every statement and report, byte for
+  byte. Another seed changes only the vectors the probes insert and the query vector they rank
+  by; in the frozen vector scenarios every probe passes or fails as with the lab's seed.
 
 ### Kept from data-platform-lab
 
@@ -217,6 +256,13 @@ with only their imports changed; they need no new extra.
 - Without DuckDB, the engine raises its own `AnalyticalError` ("DuckDB is not installed (poetry
   install --extras motherduck, or analytics)"), not a `DependencyError`; without pyarrow,
   building a publication's Arrow table raises `ModuleNotFoundError`. Both are the lab's, unchanged.
+- `CapabilityReport.describe()` looks `motherduck` up in the provider registry, as the lab's did.
+  The lab always had it registered; here, with nothing registered under that ID, it raises the
+  registry's `KeyError`, "Unknown provider 'motherduck'; known: .", the lab's lookup error. The
+  probes, `discover`, `outcome` and the quota figures need no registry.
+- The MotherDuck probe names and tables (`dpl_probe_*`, `__dpl_local_ids`), the local file name
+  `dpl-saas-mode-probe.csv` and every message. Without pyarrow the join probe lets
+  `ModuleNotFoundError` through, after `discover` has dropped the probe tables.
 - The BigQuery job label `dpl` is `data-platform-lab`, as recorded on the lab's jobs.
 - Without google-auth, the Google modules raise `GcpError`, "google-auth is not installed (poetry
   install --extras gcp)", naming the lab's `gcp` extra, which this package does not have yet;

@@ -22,6 +22,7 @@ from data_platform_core.broker import store as core_broker
 from data_platform_core.config import dotenv as core_dotenv
 from data_platform_core.config import extensions as core_extensions
 from data_platform_core.config import providers as core_providers
+from data_platform_core.config.secrets import Secret
 from data_platform_core.documents import contracts as core_contracts
 from data_platform_core.metadata import store as core_metadata
 from data_platform_core.storage import store as core_store
@@ -32,7 +33,10 @@ import data_platform_connectors
 from data_platform_connectors import parquet, vector
 from data_platform_connectors import vector as provider_neutral_vector
 from data_platform_connectors.analytical import engine as analytical_engine
+from data_platform_connectors.analytical.motherduck import capabilities as motherduck_capabilities
 from data_platform_connectors.analytical.motherduck import publication as motherduck_publication
+from data_platform_connectors.analytical.motherduck import quota as motherduck_quota
+from data_platform_connectors.analytical.motherduck import settings as motherduck_settings
 from data_platform_connectors.document import publication
 from data_platform_connectors.document.mongodb import atlas as mongodb_atlas
 from data_platform_connectors.document.mongodb import capabilities as mongodb_capabilities
@@ -524,6 +528,18 @@ def test_the_provider_model_and_extension_point_are_core_s() -> None:
         assert all(type(quota) is core_providers.Quota for quota in item.quotas)
 
 
+def test_motherduck_capabilities_and_quota_use_core_s_provider_model() -> None:
+    """Probes, reports and figures use core's model and the registry's lookup, not copies."""
+    assert vars(motherduck_capabilities)["Capability"] is core_providers.Capability
+    assert vars(motherduck_capabilities)["provider"] is provider_registry.provider
+    assert vars(motherduck_capabilities)["vector"] is vector
+    for name in ("Basis", "Measurement"):
+        assert vars(motherduck_quota)[name] is getattr(core_providers, name), name
+    for module in (motherduck_capabilities, motherduck_quota):
+        assert vars(module)["PROVIDER_ID"] == motherduck_settings.PROVIDER_ID == "motherduck"
+    assert motherduck_capabilities.VECTOR_SEED == "dpl-probe"
+
+
 def test_the_publication_contract_is_core_s() -> None:
     """The table contract is core's: the MySQL publication and the row reader re-export it."""
     for name in ("PublicationError", "SourceTable", "canonical_sha256"):
@@ -631,6 +647,27 @@ def test_missing_pyarrow_fails_only_when_a_publication_builds_its_arrow_table(
     assert plan.table == "example_table__dddddddddddd"
     with pytest.raises(ModuleNotFoundError, match="pyarrow"):
         plan.arrow_table()
+
+
+def test_missing_pyarrow_fails_only_when_the_hybrid_join_is_probed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other probes need no pyarrow; the join imports it, as the lab does (no wrapper)."""
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+
+    def never() -> Any:
+        raise AssertionError("no connection may be opened")
+
+    settings = motherduck_settings.MotherDuckSettings(
+        Secret("example-token"), "example_db", "main", None, {}
+    )
+    probes = motherduck_capabilities.Probes(
+        settings,
+        analytical_engine.AnalyticalEngine(analytical_engine.Policy.REMOTE, never),
+        analytical_engine.AnalyticalEngine(analytical_engine.Policy.HYBRID, never),
+    )
+    with pytest.raises(ModuleNotFoundError, match="pyarrow"):
+        probes.hybrid_join()
 
 
 def test_the_duckdb_extra_provides_a_version_motherduck_accepts() -> None:

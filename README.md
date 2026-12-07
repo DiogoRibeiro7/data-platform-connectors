@@ -44,7 +44,7 @@ project, bucket or host names.
 | `mysql` | `PyMySQL` 1.x | the connector `relational.mysql.client.pymysql_connector` returns |
 | `mongodb` | `pymongo` 4.x | `MongoDocumentStore`, from its first connection, and so the MongoDB capability probes and quota figures that run through it |
 | `duckdb` | `duckdb` 2.x, from 2.0.1 | `AnalyticalEngine` sessions: local DuckDB, and MotherDuck through `analytical.motherduck.settings` |
-| `motherduck` | `duckdb` and `pyarrow` (>=17.0.0) | as `duckdb`, plus Arrow data: `AnalyticalEngine.arrow`, `.stream` and `.register`, and `analytical.motherduck.publication` |
+| `motherduck` | `duckdb` and `pyarrow` (>=17.0.0) | as `duckdb`, plus Arrow data: `AnalyticalEngine.arrow`, `.stream` and `.register`, `analytical.motherduck.publication`, and the local-to-remote join probe of `analytical.motherduck.capabilities` |
 | `bigquery` | `google-auth` 2.x, `google-cloud-bigquery` 3.x and `pyarrow` (>=17.0.0) | `google.bigquery.default_client`, and `BigQueryAdapter.arrow` (pyarrow); the `google.auth` functions that need google-auth |
 | `gcs` | `google-auth` 2.x, `google-cloud-storage` 2.19 to 3.x | `google.storage.default_client`; the `google.auth` functions that need google-auth |
 | `pubsub` | `google-auth` 2.x, `google-cloud-pubsub` 2.x | `google.pubsub.default_clients`; the `google.auth` functions that need google-auth |
@@ -71,7 +71,8 @@ raises `analytical.engine.AnalyticalError`, "connect failed under the local poli
 installed (poetry install --extras motherduck, or analytics)." The message is the lab's, unchanged;
 `analytics` is a lab extra, and here the extra is `duckdb` or `motherduck`. Building a
 publication's Arrow table without pyarrow raises `ModuleNotFoundError`, as in the lab, where
-pyarrow is always installed.
+pyarrow is always installed, and so does the capability probes' local-to-remote join (after
+`discover` has dropped its probe tables).
 
 The Google modules keep the lab's errors as well: without its client library, an adapter raises
 `data_platform_connectors.google.errors.GcpError` with the command that installs it,
@@ -93,7 +94,8 @@ given.
 `relational.mysql.publication` needs none to plan, verify or publish through a client: PyMySQL
 is loaded only when its connector connects, and pyarrow only when Parquet is read. Likewise,
 `analytical.motherduck.publication` plans without an extra and loads pyarrow only to build a
-plan's Arrow table, and `AnalyticalEngine` loads DuckDB only when a session first connects.
+plan's Arrow table, `analytical.motherduck.capabilities` loads it only in its join probe, and
+`AnalyticalEngine` loads DuckDB only when a session first connects.
 `google.errors` needs no extra either, and `google.project` none of its own: it sends its
 requests through the transport it is given, which `google.auth.session_transport` builds with
 google-auth. The Google adapters load their client library only when they first build a client.
@@ -133,6 +135,8 @@ report needs none.
 | `data_platform_connectors.analytical.engine` | `AnalyticalEngine`, one query interface over local DuckDB and MotherDuck under exactly one explicit policy (`local`, the default, `remote` or `hybrid`) and never a fallback. The local policy refuses any statement or string parameter that names `md:` or the MotherDuck extension, turns extension auto-loading and auto-installing off, refuses community extensions and locks its configuration; remote sessions use SaaS mode (no local files or extensions) and cannot register local data; read-only sessions accept one `SELECT`, as typed by DuckDB's parser. Errors keep a fixed category and the DuckDB exception class, never the message; `explain` reads MotherDuck's `(L)`/`(R)` operator markers. Needs the `duckdb` extra |
 | `data_platform_connectors.analytical.motherduck.account` | the account behind a MotherDuck token (organisation match, plan, region; no user or organisation IDs), read in a hybrid session, and `require_account`, which refuses a token for another account, and hosted writes on any plan but Lite |
 | `data_platform_connectors.analytical.motherduck.publication` | reconciled publication of one pinned table: a content-addressed `<table>__<Parquet SHA-256[:12]>` table created by one `CREATE TABLE ... AS SELECT` with explicit casts, reconciled in a separate session (schema, row count, key uniqueness, column profile, content SHA-256), then accepted in the `dpl_publications` ledger, with `published`, `reused` or `recovered` receipts; `latest_accepted` and `ledger_rows` read the ledger. The Arrow table needs the `motherduck` extra |
+| `data_platform_connectors.analytical.motherduck.capabilities` | `discover`, which probes one MotherDuck database through a remote and a hybrid engine (the server catalogue, the local policy's guard and SaaS-mode isolation, a JSON column, rollback and commit, a grouped aggregate, a local Arrow table joined to a remote table, `DOUBLE[]` vectors and `array_cosine_similarity`), records each probe as `verified` or `failed` with a value-free detail, and drops its `dpl_probe_*` tables; `Probes`, `ProbeResult` and `CapabilityReport`, whose `describe()` sets each outcome beside the registered provider's documented evidence ([below](#motherduck-capability-reports-need-a-registered-provider)); `VECTOR_SEED`, the seed of the probe vectors ([below](#motherduck-probe-vectors-have-a-neutral-seed)). The join probe needs the `motherduck` extra |
+| `data_platform_connectors.analytical.motherduck.quota` | `measure`: the storage (a lower bound, over the databases this login owns) and compute (estimated) figures SQL exposes, as core `Measurement`s, with users and service accounts unknown and any figure that cannot be read unknown, never zero; `activity`: this month's query count, execution time and transfer, observed, not metered |
 | `data_platform_connectors.google.settings` | Google Cloud identifiers and policy (never credentials): the project, BigQuery (dataset, location, mode, byte ceiling), Firestore, Workload Identity Federation, inactive future services, and credential-like names in `.env.gcp` |
 | `data_platform_connectors.google.errors` | `GcpError` and `GcpPolicyError`; `sanitise`, `from_http` and `guard` turn any Google failure into an operation, a fixed category, the HTTP status and Google's reason code, never the original message; needs no Google library |
 | `data_platform_connectors.google.auth` | Application Default Credentials: `load_credentials` (refuses service account key files), `classify`, `verify` (reports a refresh and the token's lifetime, never the token) and `session_transport`; needs google-auth |
@@ -195,6 +199,20 @@ probe passes, fails or is skipped differently. With the lab's seed set, every ca
 is the lab's own;
 [`tests/test_lab_compatibility_mongodb.py`](tests/test_lab_compatibility_mongodb.py) checks
 both seeds.
+
+### MotherDuck probe vectors have a neutral seed
+
+In `data-platform-lab`, the capability probes seeded their synthetic vectors with
+`dpl-motherduck`, which names the lab's deployment. Here the vector probes store and rank
+`vector.synthetic_vectors(64, 8, seed=VECTOR_SEED)`, where
+`analytical.motherduck.capabilities.VECTOR_SEED` is `"dpl-probe"` by default: a module global
+read on every run, so a deployment that wants its own vectors sets it once at start-up (the lab
+will set `dpl-motherduck`, as it sets the TiDB `DEFAULT_DATABASE`). The seed changes only the
+vectors the probes insert and the query vector they rank by; in the frozen vector scenarios
+every probe passes or fails as with the lab's seed. With the lab's seed set, every statement
+and outcome is the lab's own;
+[`tests/test_lab_compatibility_motherduck.py`](tests/test_lab_compatibility_motherduck.py)
+checks both seeds.
 
 ## Provider registry
 
@@ -285,8 +303,9 @@ Module globals that the lab's tests patch, such as `object_storage.s3.import_mod
 `relational.mysql.client.import_module`, `parquet.import_module`,
 `document.mongodb.store.import_module` and `document.mongodb.atlas.urlopen`, are kept, and so
 is every error message. The intended behaviour changes are the TiDB default database
-([above](#tidb-has-no-default-database)) and the seed of the MongoDB probe vectors
-([above](#mongodb-probe-vectors-have-a-neutral-seed)). The storage contract is re-exported from
+([above](#tidb-has-no-default-database)) and the seeds of the MongoDB and MotherDuck probe
+vectors ([above](#mongodb-probe-vectors-have-a-neutral-seed) and
+[above](#motherduck-probe-vectors-have-a-neutral-seed)). The storage contract is re-exported from
 core rather than copied, so `data_platform_connectors.object_storage.local.StorageKeyError` *is*
 `data_platform_core.storage.store.StorageKeyError`; the broker and run-store adapters use core's
 `BrokerMessage` and `RunMetadata` directly, and the MySQL publication, the Parquet reader and
@@ -345,7 +364,8 @@ The comment on the Atlas access-list entry that `AtlasApi.grant` adds,
 `data-platform-lab CI runner (temporary)`, is kept unchanged too: it labels the temporary
 entries the lab's CI adds, and keeps the request the lab's bytes. It is the module global
 `document.mongodb.atlas.COMMENT`, read on every call, so a deployment can set its own.
-`document.mongodb.capabilities.VECTOR_SEED` is such a global too.
+`document.mongodb.capabilities.VECTOR_SEED` and `analytical.motherduck.capabilities.VECTOR_SEED`
+are such globals too.
 
 The analytical engine and the MotherDuck account and publication modules are copied the same
 way, with `SourceTable`, `PublicationError` and `Rejected` taken from core
@@ -356,8 +376,20 @@ local policy's guards, the connection configuration, every error message, the co
 table names, the ledger name and DDL, every statement with its parameters, and the receipts and
 account reports: [`tests/test_lab_compatibility_analytical.py`](tests/test_lab_compatibility_analytical.py)
 freezes them from the lab's own code at the source commit, with DuckDB and pyarrow replaced by
-recording stand-ins. The lab's Parquet export of query results (`analytical/export.py`) and the
-MotherDuck capability probes, quota report and command line stay in the lab.
+recording stand-ins.
+
+The MotherDuck capability probes and quota figures (`analytical.motherduck.capabilities` and
+`.quota`) are copied the same way, with core's provider model and the registry's `provider`.
+Their module constants (`PROBE_TABLES`, the probe sizes and the quota SQL), the probe names,
+tables and file name (`dpl_probe_*`, `__dpl_local_ids`, `dpl-saas-mode-probe.csv`), every
+statement with its parameters, the cleanup, the reports, every error message and the quota
+`Measurement`s are kept, and with the lab's seed set they are the lab's bytes:
+[`tests/test_lab_compatibility_motherduck.py`](tests/test_lab_compatibility_motherduck.py)
+freezes them from the lab's own code at the source commit, against a recording engine with
+scripted faults, with the registry holding the documented profile, a deployment's verified
+provider, nothing, or another provider only. The lab's Parquet export of query results
+(`analytical/export.py`) and its `motherduck` command line, with the quota and capability
+commands and their tests, stay in the lab.
 
 The Google Cloud modules (`google.errors`, `.auth`, `.project`, `.bigquery`, `.storage` and
 `.pubsub`) are copied the same way. Their `import_module` globals (in `google.auth`,
@@ -417,6 +449,22 @@ With the documented profile (`providers.documented.MONGODB_ATLAS`) registered as
 capability reads `documented`; a deployment whose probes have run raises the evidence it has
 verified in its own provider.
 
+### MotherDuck capability reports need a registered provider
+
+`CapabilityReport.describe()` sets each probe's outcome beside the documented evidence of
+`motherduck`, read through `providers.registry.provider`, as the lab's report read the lab's
+registry. The probes, `discover`, `CapabilityReport.outcome`, `quota.measure` and
+`quota.activity` need no registry, but until a deployment registers `motherduck`,
+`describe()` raises the registry's `KeyError`, the lab's lookup error:
+
+```text
+KeyError: "Unknown provider 'motherduck'; known: ."
+```
+
+A deployment registers its own `motherduck` provider before asking for a report, or
+`providers.documented.MOTHERDUCK`, whose evidence is `documented` except for the document
+store, which it documents as `unsupported`.
+
 ## Development
 
 ```sh
@@ -447,7 +495,11 @@ arguments without connecting, and the store's error categories cover its own err
 
 The analytical engine is tested against in-memory DuckDB databases and recording stand-ins for
 a DuckDB connection, and publication against an in-process stand-in for MotherDuck: one DuckDB
-database shared by a writing and a verifying session, each attached to `example_db`. In CI,
+database shared by a writing and a verifying session, each attached to `example_db`. The
+capability probes and quota figures run against the same kind of stand-in, which also refuses
+what SaaS mode refuses, answers `EXPLAIN` with MotherDuck's operator markers and holds the
+usage tables of `md_information_schema`, with `motherduck` registered through
+`install_providers` for the reports and quota assessments. In CI,
 the wheel with the `duckdb` or `motherduck` extra opens a local session and checks that its
 configuration is locked, with `motherduck` it registers a publication's Arrow table in that
 session, and without DuckDB it checks that the engine names the missing driver.
