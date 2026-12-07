@@ -364,7 +364,7 @@ def pinned(monkeypatch: pytest.MonkeyPatch) -> SourceTable:
         columns=(("country", "VARCHAR"), ("episode", "VARCHAR"), ("year", "INTEGER")),
         keys=("country", "episode"),
         catalog_sha256="c" * 64,
-        parquet_sha256="8f82912988f4c3300894ed7e6773da608cdaa2f0c55e23280daf3864b17102a4",
+        parquet_sha256="fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
         rows=(("PRT", "2014 benchmark", 2014), ("PRT", "2024 benchmark", 2024)),
     )
     monkeypatch.setattr(cli, "pinned_source", lambda args, environ, root: (source, 4096))
@@ -387,7 +387,7 @@ def test_bigquery_publish_apply_and_verify(
     code, report, _ = _run(bigquery_main, ["publish", *PINS, "--apply"], capsys, world)
     assert code == 0 and report["status"] == "published"
     assert report["quota_gate"]["action"] == "ok"
-    assert report["table"] == "rebenchmark_episodes__8f82912988f4"
+    assert report["table"] == "rebenchmark_episodes__fedcba987654"
     code, report, _ = _run(bigquery_main, ["verify", *PINS], capsys, world)
     assert code == 0 and report["status"] == "verified"
     code, report, _ = _run(bigquery_main, ["publications"], capsys, world)

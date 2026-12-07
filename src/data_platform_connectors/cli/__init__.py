@@ -1,1 +1,5 @@
-"""Command-line functions: the shared CLI support, the configuration CLI and the TiDB CLI."""
+"""Command-line functions.
+
+The shared CLI support, and the configuration, TiDB, MongoDB, MotherDuck and Google Cloud
+command lines.
+"""
