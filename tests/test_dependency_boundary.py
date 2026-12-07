@@ -24,6 +24,8 @@ ALLOWED = frozenset({PACKAGE, "data_platform_core", "dataexcept"})
 OPTIONAL_IMPORTS = {
     "boto3": frozenset({f"{PACKAGE}.object_storage.s3"}),
     "botocore": frozenset({f"{PACKAGE}.object_storage.s3"}),
+    "confluent_kafka": frozenset({f"{PACKAGE}.streaming.kafka"}),
+    "psycopg": frozenset({f"{PACKAGE}.relational.postgresql.run_metadata"}),
 }
 """Third-party top-level packages allowed only in the named modules (optional extras)."""
 REFUSED = (
@@ -34,6 +36,15 @@ REFUSED = (
     "data_platform",
 )
 """Packages that must never be imported: the lab, the higher layers, the deployment repo."""
+NO_EXTRA = (
+    f"{PACKAGE}.relational.tidb.settings",
+    f"{PACKAGE}.relational.postgresql.neon",
+    f"{PACKAGE}.document.mongodb.settings",
+    f"{PACKAGE}.analytical.motherduck.settings",
+    f"{PACKAGE}.google.settings",
+    f"{PACKAGE}.vector",
+)
+"""Settings and helper modules that need no extra: the standard library and core only."""
 
 
 def _module_name(path: Path) -> str:
@@ -100,6 +111,18 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.object_storage.roles",
         f"{PACKAGE}.object_storage.s3",
         f"{PACKAGE}.object_storage.selection",
+        f"{PACKAGE}.relational",
+        f"{PACKAGE}.relational.postgresql",
+        f"{PACKAGE}.relational.postgresql.run_metadata",
+        f"{PACKAGE}.relational.tidb",
+        f"{PACKAGE}.document",
+        f"{PACKAGE}.document.mongodb",
+        f"{PACKAGE}.analytical",
+        f"{PACKAGE}.analytical.motherduck",
+        f"{PACKAGE}.google",
+        f"{PACKAGE}.streaming",
+        f"{PACKAGE}.streaming.kafka",
+        *NO_EXTRA,
     } <= modules
 
 
@@ -109,10 +132,34 @@ def test_the_scan_sees_the_dynamic_boto3_import() -> None:
     assert {"boto3", "botocore.config", "dataexcept"} <= names
 
 
+@pytest.mark.parametrize(
+    ("path", "driver"),
+    [
+        (("streaming", "kafka.py"), "confluent_kafka"),
+        (("relational", "postgresql", "run_metadata.py"), "psycopg"),
+    ],
+)
+def test_the_scan_sees_the_dynamic_kafka_and_psycopg_imports(
+    path: tuple[str, ...], driver: str
+) -> None:
+    source = SOURCE_ROOT.joinpath(*path).read_text(encoding="utf-8")
+    names = {name for _, name in _imported_names(ast.parse(source))}
+    assert {driver, "dataexcept", "data_platform_core"} <= {name.split(".")[0] for name in names}
+
+
 @pytest.mark.parametrize("path", _sources(), ids=_module_name)
 def test_module_imports_only_what_its_layer_allows(path: Path) -> None:
     source = path.read_text(encoding="utf-8")
     assert violations(source, _module_name(path)) == []
+
+
+@pytest.mark.parametrize("module", NO_EXTRA)
+def test_settings_and_vector_modules_need_no_extra(module: str) -> None:
+    """They import the standard library and core only, so no driver is ever needed for them."""
+    path = SOURCE_ROOT.joinpath(*module.split(".")[1:]).with_suffix(".py")
+    names = {name for _, name in _imported_names(ast.parse(path.read_text(encoding="utf-8")))}
+    tops = {name.split(".", 1)[0] for name in names}
+    assert tops <= {*sys.stdlib_module_names, "data_platform_core"}, sorted(names)
 
 
 @pytest.mark.parametrize("package", REFUSED)
@@ -134,10 +181,26 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
         ("from pymongo import MongoClient\n", f"{PACKAGE}.object_storage.s3"),
         ("from google.cloud import storage\n", f"{PACKAGE}.object_storage.s3"),
         ("def f():\n    import psycopg\n", f"{PACKAGE}.object_storage.selection"),
+        ("import pymysql\n", f"{PACKAGE}.relational.tidb.settings"),
+        ("def f():\n    import psycopg\n", f"{PACKAGE}.relational.postgresql.neon"),
+        ("from pymongo import MongoClient\n", f"{PACKAGE}.document.mongodb.settings"),
+        ("import duckdb\n", f"{PACKAGE}.analytical.motherduck.settings"),
+        ("from google.auth import default\n", f"{PACKAGE}.google.settings"),
+        ("import numpy\n", f"{PACKAGE}.vector"),
         ("from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import pyarrow\n", PACKAGE),
         ("__import__(name)\n", PACKAGE),
         ("from . import local\n", f"{PACKAGE}.object_storage"),
         ("from .local import normalize_key\n", f"{PACKAGE}.object_storage.s3"),
+        ("import confluent_kafka\n", f"{PACKAGE}.object_storage.s3"),
+        ("import psycopg\n", f"{PACKAGE}.streaming.kafka"),
+        ("import boto3\n", f"{PACKAGE}.streaming.kafka"),
+        ("from confluent_kafka import Producer\n", f"{PACKAGE}.streaming"),
+        (
+            "import importlib\nimportlib.import_module('confluent_kafka')\n",
+            f"{PACKAGE}.relational.postgresql.run_metadata",
+        ),
+        ("from psycopg import sql\n", f"{PACKAGE}.relational.postgresql"),
+        ("import psycopg\n", f"{PACKAGE}.relational"),
     ],
 )
 def test_the_check_refuses_drivers_outside_their_extra_and_relative_imports(
@@ -159,3 +222,23 @@ def test_the_check_allows_the_standard_library_core_dataexcept_and_the_declared_
         "config = import_module('botocore.config')\n"
     )
     assert violations(source, f"{PACKAGE}.object_storage.s3") == []
+
+
+@pytest.mark.parametrize(
+    ("driver", "module"),
+    [
+        ("confluent_kafka", f"{PACKAGE}.streaming.kafka"),
+        ("psycopg", f"{PACKAGE}.relational.postgresql.run_metadata"),
+    ],
+)
+def test_the_check_allows_the_kafka_and_postgresql_drivers_in_their_own_module(
+    driver: str, module: str
+) -> None:
+    source = (
+        "from importlib import import_module\n"
+        f"driver = import_module({driver!r})\n"
+        f"from {driver} import anything\n"
+        "from data_platform_core.broker.store import BrokerMessage\n"
+        "from data_platform_core.observability import RunMetadata\n"
+    )
+    assert violations(source, module) == []

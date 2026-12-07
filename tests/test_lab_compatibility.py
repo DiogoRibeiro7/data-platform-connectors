@@ -1,22 +1,40 @@
 """Byte-equality with data-platform-lab at the source commit.
 
 Object keys, on-disk paths and temporary names, the S3 selection embedded in hashed job files,
-and the role descriptions the lab prints as JSON must not change when the lab starts importing
-these modules from here: data and reports already written depend on them. Every expected value
-below was computed by running the lab's own code at ``SOURCE_COMMIT`` (a ``git archive`` export
-of ``python/src`` with DataExcept 1.2.0) on Python 3.11, 3.12, 3.13 and 3.14, which agreed, and
-frozen here. All inputs are neutral examples.
+the role and provider-settings descriptions and errors the lab prints as JSON, the connection
+options built from those settings, and the synthetic vectors and distances its probes compare
+must not change when the lab starts importing these modules from here: data and reports already
+written depend on them. Nor may the statements, parameters and JSON column payloads the
+run-metadata store sends to PostgreSQL, its advisory-lock key, or the calls the Kafka broker
+makes on its client: recorded runs, running claims and published messages depend on them. Every
+expected value below was computed by running the lab's own code at ``SOURCE_COMMIT`` (a ``git
+archive`` export of ``python/src`` with DataExcept 1.2.0) on Python 3.11, 3.12, 3.13 and 3.14,
+which agreed, and frozen here. All inputs are neutral examples.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import pathlib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
+from urllib.parse import quote_plus
 
 import pytest
+from data_platform_core.config.errors import ConfigurationError
 
+from data_platform_connectors import vector
+from data_platform_connectors.analytical.motherduck import settings as motherduck
+from data_platform_connectors.document.mongodb import settings as mongodb
+from data_platform_connectors.google import settings as gcp
 from data_platform_connectors.object_storage.local import (
     LocalBlobStore,
     StorageKeyError,
@@ -29,6 +47,9 @@ from data_platform_connectors.object_storage.roles import (
 )
 from data_platform_connectors.object_storage.s3 import S3BlobStore
 from data_platform_connectors.object_storage.selection import S3Storage
+from data_platform_connectors.relational.postgresql import neon, run_metadata
+from data_platform_connectors.relational.tidb import settings as tidb
+from data_platform_connectors.streaming import kafka as streaming_kafka
 
 SOURCE_COMMIT = "d8ad4d5172dd04691b3c634fe0d9690c249b4dc3"
 
@@ -708,6 +729,3050 @@ def test_role_catalogue_is_frozen() -> None:
 
 def test_every_frozen_description_is_covered() -> None:
     assert set(DESCRIPTIONS) == {*ROLE_CASES, "files"}
+
+
+# Provider settings and vector helpers ----------------------------------------------------
+#
+# ``_settings_reports`` and ``_vector_reports`` run every case below; at ``SOURCE_COMMIT`` the
+# lab's code produced ``SETTINGS_REPORTS`` and ``VECTOR_REPORTS``. A settings case reports the
+# value-free ``describe()`` and the connection options built from it, or the ``describe()`` of
+# the ConfigurationError raised. Credentials are fake, and the two outputs that carry one (a
+# MongoDB URI, the MotherDuck connection config) are frozen with it replaced by a placeholder.
+
+
+def _report(render: Any, function: Any, *args: Any, **kwargs: Any) -> Any:
+    try:
+        resolved = function(*args, **kwargs)
+    except ConfigurationError as error:
+        return error.describe()
+    return render(resolved)
+
+
+def _with(base: dict[str, str], **overrides: str | None) -> dict[str, str]:
+    """``base`` with ``overrides`` applied; ``None`` removes a name."""
+    merged: dict[str, str | None] = {**base, **overrides}
+    return {name: value for name, value in merged.items() if value is not None}
+
+
+def _write(root: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        (root / name).write_text(text, encoding="utf-8")
+
+
+TIDB_HOST = "gateway01.example-region-1.prod.aws.tidbcloud.com"
+TIDB_PREFIX = "Ab12Cd34Ef56Gh7"
+TIDB_BASE = {
+    "TIDB_HOST": TIDB_HOST,
+    "TIDB_PORT": "4000",
+    "TIDB_DATABASE": "example_db",
+    "TIDB_USER": f"{TIDB_PREFIX}.root",
+    "TIDB_PASSWORD": "AdminSecretValue1",
+    "TIDB_WRITER_USER": f"{TIDB_PREFIX}.dpl_writer",
+    "TIDB_WRITER_PASSWORD": "WriterSecretValue2",
+    "TIDB_READER_USER": f"{TIDB_PREFIX}.dpl_reader",
+    "TIDB_READER_PASSWORD": "ReaderSecretValue3",
+}
+# (role, environment); TIDB_DATABASE is set, so no default database is involved.
+TIDB_CASES: dict[str, tuple[str, dict[str, str]]] = {
+    "cloud-writer": ("writer", TIDB_BASE),
+    "cloud-alicloud-dev": (
+        "reader",
+        _with(
+            TIDB_BASE,
+            TIDB_HOST="Gateway02.Example-Region-2.dev.alicloud.tidbcloud.com",
+            TIDB_PORT=None,
+        ),
+    ),
+    "other-host": (
+        "reader",
+        _with(TIDB_BASE, TIDB_HOST="db.example.org", TIDB_PORT="3306", TIDB_READER_USER="reader"),
+    ),
+    "loopback-without-tls": (
+        "reader",
+        _with(
+            TIDB_BASE,
+            TIDB_HOST="127.0.0.1",
+            TIDB_SSL_VERIFY_CERT="false",
+            TIDB_SSL_VERIFY_IDENTITY="no",
+            TIDB_READER_USER="reader",
+        ),
+    ),
+    "loopback-with-tls": (
+        "writer",
+        _with(TIDB_BASE, TIDB_HOST="localhost", TIDB_SSL_VERIFY_CERT="YES", TIDB_WRITER_USER="w"),
+    ),
+    "writer-pair-missing": (
+        "writer",
+        _with(TIDB_BASE, TIDB_WRITER_USER=None, TIDB_WRITER_PASSWORD=None),
+    ),
+    "half-set-pair": ("reader", _with(TIDB_BASE, TIDB_READER_PASSWORD=None)),
+    "administrator-as-writer": ("writer", _with(TIDB_BASE, TIDB_WRITER_USER=f"{TIDB_PREFIX}.root")),
+    "remote-tls-off": (
+        "reader",
+        _with(TIDB_BASE, TIDB_SSL_VERIFY_CERT="false", TIDB_SSL_VERIFY_IDENTITY="0"),
+    ),
+    "cloud-user-without-prefix": ("reader", _with(TIDB_BASE, TIDB_READER_USER="dpl_reader")),
+    "missing-ca-file": ("reader", _with(TIDB_BASE, TIDB_CA_PATH="does-not-exist.pem")),
+    "many-problems": (
+        "reader",
+        _with(
+            TIDB_BASE,
+            TIDB_HOST="bad host",
+            TIDB_PORT="70000",
+            TIDB_DATABASE="Information_Schema",
+            TIDB_SSL_VERIFY_CERT="maybe",
+            TIDB_READER_USER=None,
+        ),
+    ),
+}
+# (role, environment) without TIDB_DATABASE: the lab's DEFAULT_DATABASE applies, so these are
+# compared in lab mode, with DEFAULT_DATABASE set to the lab's value.
+TIDB_DEFAULT_DATABASE_CASES: dict[str, tuple[str, dict[str, str]]] = {
+    "default-database": ("reader", _with(TIDB_BASE, TIDB_DATABASE=None)),
+    "default-database-and-port": ("admin", _with(TIDB_BASE, TIDB_DATABASE=None, TIDB_PORT=None)),
+    "nothing-set": ("reader", {}),
+}
+TIDB_HOSTS = [
+    TIDB_HOST,
+    "gateway02.example-region-2.dev.alicloud.tidbcloud.com",
+    "gateway1.example-region-1.prod.aws.tidbcloud.com",
+    "gateway01.example-region-1.prod.gcp.tidbcloud.com",
+    "GATEWAY01.EXAMPLE-REGION-1.PROD.AWS.TIDBCLOUD.COM",
+    "db.example.org",
+]
+TIDB_USERS = [f"{TIDB_PREFIX}.dpl_writer", "root", "a.b.c", "x" * 21 + ".user", "prefix.", ".user"]
+
+
+def _tidb_report(role: str, environ: dict[str, str]) -> Any:
+    return _report(
+        lambda settings: settings.describe(),
+        tidb.resolve_tidb,
+        tidb.TidbRole(role),
+        environ=environ,
+    )
+
+
+def _tidb_files_report(root: Path) -> dict[str, object]:
+    """Layered files, a CA file and a process override, read through ``DPL_ENV_DIR``."""
+    _write(
+        root,
+        {
+            ".env.example": "",
+            ".env": "TIDB_PORT=4001\nTIDB_DATABASE=shared_db\n",
+            ".env.tidb": (
+                f"TIDB_HOST={TIDB_HOST}\nTIDB_PORT=4000\nTIDB_DATABASE=example_db\n"
+                f"TIDB_READER_USER={TIDB_PREFIX}.dpl_reader\nTIDB_READER_PASSWORD=FileSecret4\n"
+                f"TIDB_CA_PATH={root.as_posix()}/example-ca.pem\n"
+            ),
+            ".env.local": "TIDB_READER_PASSWORD=LocalSecret5\n",
+            "example-ca.pem": "placeholder, never read\n",
+        },
+    )
+    environ = {"DPL_ENV_DIR": str(root), "TIDB_DATABASE": "example_override"}
+    settings = tidb.resolve_tidb(tidb.TidbRole.READER, environ=environ, root=root)
+    return {
+        "describe": settings.describe(),
+        "password_from_local_file": settings.password.reveal() == "LocalSecret5",
+    }
+
+
+MONGO_HOST = "example-cluster.ab12cd.mongodb.net"
+MONGO_USER = "dpl_user"
+MONGO_PASSWORD = "p@ss:w/rd#Secret1"
+MONGO_LITERAL = (
+    f"mongodb+srv://{MONGO_USER}:{quote_plus(MONGO_PASSWORD)}@{MONGO_HOST}/example_db"
+    "?retryWrites=true"
+)
+MONGO_BASE = {
+    "MONGODB_CLUSTER": "example-cluster",
+    "MONGODB_HOST": MONGO_HOST,
+    "MONGODB_DATABASE": "example_db",
+    "MONGODB_USERNAME": MONGO_USER,
+    "MONGODB_PASSWORD": MONGO_PASSWORD,
+    "MONGODB_URI": (
+        "mongodb+srv://${MONGODB_USERNAME}:${MONGODB_PASSWORD}@${MONGODB_HOST}/"
+        "${MONGODB_DATABASE}?retryWrites=true&w=majority&appName=${MONGODB_CLUSTER}"
+    ),
+}
+# (environment, resolve_mongodb options).
+MONGO_CASES: dict[str, tuple[dict[str, str], dict[str, bool]]] = {
+    "canonical": (MONGO_BASE, {}),
+    "canonical-tuned-without-cluster": (
+        _with(
+            MONGO_BASE,
+            MONGODB_CLUSTER=None,
+            MONGODB_CONNECT_TIMEOUT_MS="5000",
+            MONGODB_SOCKET_TIMEOUT_MS="600000",
+            MONGODB_MAX_POOL_SIZE="1",
+        ),
+        {},
+    ),
+    "canonical-with-agreeing-legacy": (
+        _with(
+            MONGO_BASE,
+            ONS_PAY_MONGODB_URI=f"mongodb+srv://{MONGO_USER}:other@{MONGO_HOST}/",
+            ONS_PAY_MONGODB_DATABASE="example_db",
+        ),
+        {},
+    ),
+    "literal-only": ({"MONGODB_URI": MONGO_LITERAL}, {"require_atlas": True}),
+    "legacy-local": (
+        {
+            "ONS_PAY_MONGODB_URI": "mongodb://127.0.0.1:27017",
+            "ONS_PAY_MONGODB_DATABASE": "local_test",
+        },
+        {},
+    ),
+    "compose-service": ({"MONGODB_URI": "mongodb://mongodb:27017/example_db?tls=true"}, {}),
+    "nothing-set": ({}, {}),
+    "unknown-template-reference": (
+        _with(MONGO_BASE, MONGODB_URI="mongodb+srv://${OTHER_SECRET}@x/"),
+        {},
+    ),
+    "literal-other-host": (
+        _with(MONGO_BASE, MONGODB_URI=f"mongodb+srv://{MONGO_USER}:x@other.zz99yy.mongodb.net/"),
+        {},
+    ),
+    "literal-other-database": (
+        _with(MONGO_BASE, MONGODB_URI=f"mongodb+srv://{MONGO_USER}:x@{MONGO_HOST}/elsewhere"),
+        {},
+    ),
+    "legacy-other-user": (
+        _with(MONGO_BASE, ONS_PAY_MONGODB_URI=f"mongodb+srv://someone:p@{MONGO_HOST}/"),
+        {},
+    ),
+    "legacy-other-database": (_with(MONGO_BASE, ONS_PAY_MONGODB_DATABASE="other_db"), {}),
+    "legacy-refused": (
+        {"ONS_PAY_MONGODB_URI": "mongodb://127.0.0.1:27017", "MONGODB_DATABASE": "example_db"},
+        {"allow_legacy": False},
+    ),
+    "half-set-credentials": (_with(MONGO_BASE, MONGODB_PASSWORD=None), {}),
+    "reserved-database": (_with(MONGO_BASE, MONGODB_DATABASE="Admin"), {}),
+    "not-an-atlas-host": (_with(MONGO_BASE, MONGODB_HOST="db.example.com"), {}),
+    "malformed-cluster-and-numbers": (
+        _with(
+            MONGO_BASE,
+            MONGODB_CLUSTER="-bad",
+            MONGODB_CONNECT_TIMEOUT_MS="5",
+            MONGODB_MAX_POOL_SIZE="500",
+        ),
+        {},
+    ),
+    "atlas-without-tls": (
+        {"MONGODB_URI": f"mongodb://{MONGO_USER}:x@{MONGO_HOST}:27017/", "MONGODB_DATABASE": "db"},
+        {},
+    ),
+    "unknown-host": ({"MONGODB_URI": "mongodb://db.example.com:27017/example_db"}, {}),
+    "local-refused-when-atlas-required": (
+        {"ONS_PAY_MONGODB_URI": "mongodb://localhost:27017", "MONGODB_DATABASE": "example_db"},
+        {"require_atlas": True},
+    ),
+    "malformed-uri": ({"MONGODB_URI": "mongodb+srv://u:p@[bad/", "MONGODB_DATABASE": "db"}, {}),
+}
+MONGO_ATLAS = {
+    "MONGODB_CLUSTER": "example-cluster",
+    "MONGODB_ATLAS_PROJECT_ID": "0123456789abcdef01234567",
+    "MONGODB_ATLAS_CLIENT_ID": "mdb_sa_id_0123456789abcdef01234567",
+    "MONGODB_ATLAS_CLIENT_SECRET": "mdb_sa_sk_SecretValue0123456789",
+}
+MONGO_ATLAS_CASES: dict[str, dict[str, str]] = {
+    "complete": MONGO_ATLAS,
+    "nothing-set": {"MONGODB_CLUSTER": "example-cluster"},
+    "project-only": {"MONGODB_ATLAS_PROJECT_ID": "0123456789abcdef01234567"},
+    "malformed": _with(
+        MONGO_ATLAS,
+        MONGODB_ATLAS_PROJECT_ID="not-a-project",
+        MONGODB_ATLAS_CLIENT_SECRET="short",
+        MONGODB_CLUSTER="-bad",
+    ),
+}
+
+
+def _mongo_render(settings: Any) -> dict[str, object]:
+    return {
+        "describe": settings.describe(),
+        "client_options": settings.client_options(),
+        "uri": settings.uri.reveal().replace(quote_plus(MONGO_PASSWORD), "<password>"),
+    }
+
+
+def _mongo_files_report(root: Path) -> dict[str, object]:
+    _write(
+        root,
+        {
+            ".env.example": "",
+            ".env.mongodb": "".join(f"{name}={value}\n" for name, value in MONGO_BASE.items()),
+        },
+    )
+    environ = {"DPL_ENV_DIR": str(root), "MONGODB_DATABASE": "example_override"}
+    return mongodb.resolve_mongodb(environ=environ, root=root).describe()
+
+
+def _jwt(claims: object) -> str:
+    def segment(value: object) -> str:
+        raw = json.dumps(value).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    return ".".join((segment({"alg": "none"}), segment(claims), "c2lnbmF0dXJl"))
+
+
+MOTHERDUCK_TOKEN = "dpltestAAAA.dpltestBBBB.dpltestCCCC"  # shaped like a token; not a credential
+MOTHERDUCK_BASE = {
+    "MOTHERDUCK_TOKEN": MOTHERDUCK_TOKEN,
+    "MOTHERDUCK_ORGANIZATION": "example_org",
+    "MOTHERDUCK_DATABASE": "example_db",
+    "MOTHERDUCK_SCHEMA": "main",
+}
+MOTHERDUCK_CASES: dict[str, dict[str, str]] = {
+    "complete": MOTHERDUCK_BASE,
+    "defaults-with-expiring-token": {
+        "MOTHERDUCK_TOKEN": _jwt({"exp": 1_900_000_000, "sub": "x"}),
+        "MOTHERDUCK_DATABASE": "example_db",
+    },
+    "literal-uri": _with(
+        MOTHERDUCK_BASE, MOTHERDUCK_URI="md:example_db?saas_mode=true&attach_mode=single"
+    ),
+    "token-missing": _with(MOTHERDUCK_BASE, MOTHERDUCK_TOKEN=None),
+    "token-malformed": _with(MOTHERDUCK_BASE, MOTHERDUCK_TOKEN="short.token.value"),
+    "database-reserved": _with(MOTHERDUCK_BASE, MOTHERDUCK_DATABASE="My_DB"),
+    "database-as-uri": _with(MOTHERDUCK_BASE, MOTHERDUCK_DATABASE="md:example_db"),
+    "schema-reserved": _with(MOTHERDUCK_BASE, MOTHERDUCK_SCHEMA="PG_CATALOG"),
+    "organization-malformed": _with(MOTHERDUCK_BASE, MOTHERDUCK_ORGANIZATION="org name"),
+    "everything-missing": {},
+}
+# MOTHERDUCK_URI values: accepted (the target is unchanged) or refused.
+MOTHERDUCK_URIS = [
+    "md:${MOTHERDUCK_DATABASE}",
+    "md:${MOTHERDUCK_DATABASE}?saas_mode=true",
+    "md:example_db",
+    "MD:example_db?dbinstance_inactivity_ttl=0s",
+    "md:",
+    f"md:example_db?motherduck_token={MOTHERDUCK_TOKEN}",
+    "md:?TOKEN=x",
+    "md:${MOTHERDUCK_TOKEN}",
+    "md:${HOME}",
+    "md:another_database",
+    "md:example_db?unknown=1",
+    "md:example_db?saas_mode",
+    "duckdb:///example.duckdb",
+]
+# Token expiry, decoded locally from the JWT payload.
+MOTHERDUCK_EXPIRY_TOKENS = {
+    "expiring": _jwt({"exp": 1_900_000_000}),
+    "without-expiry": _jwt({"sub": "no expiry"}),
+    "text-expiry": _jwt({"exp": "soon"}),
+    "boolean-expiry": _jwt({"exp": True}),
+    "float-expiry": _jwt({"exp": 1.5}),
+    "overflowing-expiry": _jwt({"exp": 10**20}),
+    "list-claims": _jwt([1, 2, 3]),
+    "not-a-jwt": MOTHERDUCK_TOKEN,
+}
+MOTHERDUCK_TARGETS: dict[str, dict[str, str]] = {
+    "database-and-schema": {"MOTHERDUCK_DATABASE": "example_db", "MOTHERDUCK_SCHEMA": "Analytics"},
+    "nothing-set": {"MOTHERDUCK_TOKEN": MOTHERDUCK_TOKEN},
+    "reserved": {"MOTHERDUCK_DATABASE": "main", "MOTHERDUCK_SCHEMA": "information_schema"},
+}
+
+
+def _motherduck_render(settings: Any) -> dict[str, object]:
+    config = settings.connection_config()
+    return {
+        "describe": settings.describe(),
+        "uris": [
+            settings.uri(saas_mode=True),
+            settings.uri(saas_mode=False),
+            settings.uri(saas_mode=True, with_database=False),
+            settings.uri(saas_mode=False, with_database=False),
+        ],
+        "connection_config": {**config, "motherduck_token": "<token>"},
+        "token_in_config": config["motherduck_token"] == settings.token.reveal(),
+    }
+
+
+def _motherduck_uri_report(uri: str) -> Any:
+    return _report(
+        lambda settings: settings.uri(saas_mode=True),
+        motherduck.resolve_motherduck,
+        environ=_with(MOTHERDUCK_BASE, MOTHERDUCK_URI=uri),
+    )
+
+
+def _motherduck_expiry(token: str) -> Any:
+    environ = _with(MOTHERDUCK_BASE, MOTHERDUCK_TOKEN=token)
+    return motherduck.resolve_motherduck(environ=environ).token_expiry().describe()
+
+
+GCP_PROJECT = "example-project-1"
+GCP_NUMBER = "123456789012"
+GCP_SERVICE_ACCOUNT = f"example-ci@{GCP_PROJECT}.iam.gserviceaccount.com"
+GCP_PROVIDER = (
+    f"projects/{GCP_NUMBER}/locations/global/workloadIdentityPools/example-pool"
+    "/providers/example-provider"
+)
+GCP_BASE = {
+    "GOOGLE_CLOUD_PROJECT": GCP_PROJECT,
+    "GOOGLE_CLOUD_PROJECT_NUMBER": GCP_NUMBER,
+    "GCP_AUTH_MODE": "adc",
+    "GCP_WORKLOAD_IDENTITY_PROVIDER": GCP_PROVIDER,
+    "GCP_SERVICE_ACCOUNT": GCP_SERVICE_ACCOUNT,
+    "BIGQUERY_DATASET": "example_dataset",
+    "BIGQUERY_LOCATION": "US",
+    "BIGQUERY_MODE": "sandbox",
+    "BIGQUERY_MAX_BYTES_BILLED": "10485760",
+    "FIRESTORE_DATABASE": "(default)",
+    "FIRESTORE_LOCATION": "nam5",
+    "GCP_ALLOW_BILLING": "false",
+}
+# (resolver, environment).
+GCP_CASES: dict[str, tuple[str, dict[str, str]]] = {
+    "project-explicit-policy": (
+        "project",
+        _with(GCP_BASE, GCP_AUTH_MODE=" Workload-Identity ", GCP_ALLOW_BILLING="TRUE"),
+    ),
+    "project-missing": ("project", {}),
+    "project-malformed": (
+        "project",
+        _with(
+            GCP_BASE,
+            GOOGLE_CLOUD_PROJECT="Bad_Project",
+            GOOGLE_CLOUD_PROJECT_NUMBER="12ab",
+            GCP_AUTH_MODE="service-account-key",
+            GCP_ALLOW_BILLING="maybe",
+        ),
+    ),
+    "bigquery-defaults": (
+        "bigquery",
+        _with(GCP_BASE, BIGQUERY_MODE=None, BIGQUERY_MAX_BYTES_BILLED=None),
+    ),
+    "bigquery-standard": (
+        "bigquery",
+        _with(
+            GCP_BASE,
+            BIGQUERY_MODE="Standard",
+            GCP_ALLOW_BILLING="true",
+            BIGQUERY_LOCATION="europe-west2",
+            BIGQUERY_MAX_BYTES_BILLED=str(1 << 40),
+        ),
+    ),
+    "bigquery-standard-without-billing": ("bigquery", _with(GCP_BASE, BIGQUERY_MODE="standard")),
+    "bigquery-malformed": (
+        "bigquery",
+        _with(
+            GCP_BASE,
+            BIGQUERY_DATASET="has-dash",
+            BIGQUERY_LOCATION="Mars",
+            BIGQUERY_MODE="premium",
+            BIGQUERY_MAX_BYTES_BILLED=str((1 << 40) + 1),
+        ),
+    ),
+    "bigquery-zero-bytes": ("bigquery", _with(GCP_BASE, BIGQUERY_MAX_BYTES_BILLED="0")),
+    "firestore-blank-database": ("firestore", _with(GCP_BASE, FIRESTORE_DATABASE="")),
+    "firestore-malformed": (
+        "firestore",
+        _with(GCP_BASE, FIRESTORE_DATABASE="Not Valid", FIRESTORE_LOCATION="Mars"),
+    ),
+    "firestore-location-missing": ("firestore", _with(GCP_BASE, FIRESTORE_LOCATION=None)),
+    "federation": ("federation", GCP_BASE),
+    "federation-other-project-number": (
+        "federation",
+        _with(
+            GCP_BASE,
+            GCP_WORKLOAD_IDENTITY_PROVIDER=GCP_PROVIDER.replace(GCP_NUMBER, "999999999999"),
+        ),
+    ),
+    "federation-other-project": (
+        "federation",
+        _with(GCP_BASE, GCP_SERVICE_ACCOUNT="example-ci@other-project-1.iam.gserviceaccount.com"),
+    ),
+    "federation-malformed": (
+        "federation",
+        _with(GCP_BASE, GCP_WORKLOAD_IDENTITY_PROVIDER="github", GCP_SERVICE_ACCOUNT="x@a.example"),
+    ),
+    "federation-missing": (
+        "federation",
+        _with(GCP_BASE, GCP_SERVICE_ACCOUNT=None, GCP_WORKLOAD_IDENTITY_PROVIDER=None),
+    ),
+    "inactive": (
+        "inactive",
+        {
+            "GCS_BUCKET": "example-bucket",
+            "GCS_LOCATION": "us-east1",
+            "BIGLAKE_CATALOG": "example_catalog",
+            "PUBSUB_TOPIC": "example-topic",
+        },
+    ),
+    "inactive-malformed": (
+        "inactive",
+        {"PUBSUB_TOPIC": "goog-reserved", "GCS_BUCKET": "Bad Bucket", "GCS_LOCATION": "Mars"},
+    ),
+}
+
+
+def _gcp_render(settings: Any) -> dict[str, object]:
+    report: dict[str, object] = {"describe": settings.describe()}
+    if isinstance(settings, gcp.BigQuerySettings):
+        report.update(dataset_ref=settings.dataset_ref, sandbox=settings.sandbox)
+    if isinstance(settings, gcp.FederationSettings):
+        report.update(pool=settings.pool, provider_id=settings.provider_id)
+    return report
+
+
+def _gcp_files_report(root: Path) -> dict[str, object]:
+    _write(
+        root,
+        {
+            ".env.example": "",
+            ".env.gcp": (
+                f"GOOGLE_CLOUD_PROJECT={GCP_PROJECT}\nGOOGLE_CLOUD_PROJECT_NUMBER={GCP_NUMBER}\n"
+                "FIRESTORE_LOCATION=nam5\nGCP_ACCESS_TOKEN=\n"
+                "GOOGLE_APPLICATION_CREDENTIALS=/tmp/key.json\nGCP_PRIVATE_KEY=-----BEGIN\n"
+            ),
+            ".env.local": "FIRESTORE_DATABASE=example-db\n",
+        },
+    )
+    environ = {"DPL_ENV_DIR": str(root), "GCP_ALLOW_BILLING": "true"}
+    return {
+        "describe": gcp.resolve_firestore(environ=environ, root=root).describe(),
+        "credential_like_names": gcp.credential_like_names(root),
+        "credential_like_names_without_root": gcp.credential_like_names(None),
+    }
+
+
+NEON_FILES: dict[str, str | None] = {
+    "both-urls": (
+        "DATABASE_URL=postgresql://db.example.org/pooled\n"
+        "DATABASE_URL_UNPOOLED='postgresql://db.example.org/direct'\n"
+        "NEON_AUTH_BASE_URL=https://auth.example.org\n"
+    ),
+    "pooled-only": "DATABASE_URL=postgresql://db.example.org/pooled\nDATABASE_URL_UNPOOLED=\n",
+    "no-urls": "PGHOST=db.example.org\n",
+    "missing": None,
+    "unterminated": 'DATABASE_URL="unterminated\n',
+    "duplicate": "DATABASE_URL=a\nDATABASE_URL=b\n",
+    "export-prefix": "export DATABASE_URL=x\n",
+}
+
+
+def _neon_report(root: Path, name: str) -> list[Any]:
+    path = root / f".env.{name}"
+    text = NEON_FILES[name]
+    if text is not None:
+        path.write_text(text, encoding="utf-8")
+    try:
+        urls = neon.neon_connection_urls(path)
+    except neon.NeonEnvironmentError as error:
+        return [str(error), error.__cause__ is None and error.__suppress_context__]
+    return list(urls.items())
+
+
+# synthetic_vectors(count, dimensions, seed): components are frozen as numerators over 1024.
+VECTOR_SYNTHETIC: list[tuple[int, int, str | None]] = [
+    (1, 1, None),
+    (3, 4, None),
+    (4, 8, "s"),
+    (2, 3, ""),
+    (2, 5, "ünïcödé"),
+]
+# Larger outputs, frozen as the SHA-256 of their repr.
+VECTOR_DIGESTS: list[tuple[int, int, str | None]] = [
+    (1000, 16, None),
+    (64, 1536, "wide"),
+    (5000, 1, "single"),
+]
+VECTOR_INVALID: list[tuple[str, list[Any]]] = [
+    ("synthetic_vectors", [0, 1]),
+    ("synthetic_vectors", [100_001, 1]),
+    ("synthetic_vectors", [1, 0]),
+    ("synthetic_vectors", [1, 16_384]),
+    ("check_dimensions", [True]),
+    ("check_dimensions", [2.0]),
+    ("check_dimensions", [16_383]),
+    ("validate", [[]]),
+    ("validate", [[1, 2.5, -0.0]]),
+    ("validate", [[float("nan")]]),
+    ("validate", [[float("-inf")]]),
+    ("validate", [[True]]),
+    ("validate", [["1"]]),
+    ("validate", [[0.0] * 16_384]),
+    ("cosine_distance", [[0, 0], [1, 1]]),
+    ("cosine_distance", [[1], [1, 2]]),
+    ("l2_distance", [[1], [1, 2]]),
+    ("nearest", [[1.0, 0.0], [[1.0, 0.0]], 0, "l2"]),
+    ("nearest", [[1.0, 0.0], [[1.0, 0.0]], 2, "l2"]),
+]
+VECTOR_PAIRS: list[tuple[list[float], list[float]]] = [
+    ([1, 0], [0, 1]),
+    ([1, 1], [2, 2]),
+    ([1, 2, 3], [-3, -2, -1]),
+    ([0.5, -0.25, 1.0], [0.125, 0.75, -1.0]),
+]
+
+
+def _vector_rows(vectors: list[tuple[float, ...]]) -> list[list[int]]:
+    assert all(type(value) is float for row in vectors for value in row)
+    return [[int(value * 1024) for value in row] for row in vectors]
+
+
+def _vector_outcome(name: str, args: list[Any]) -> list[Any]:
+    try:
+        return ["ok", getattr(vector, name)(*args)]
+    except ValueError as error:
+        return ["ValueError", str(error)]
+
+
+def _vector_reports() -> dict[str, Any]:
+    def synthetic(count: int, dimensions: int, seed: str | None) -> list[tuple[float, ...]]:
+        if seed is None:
+            return vector.synthetic_vectors(count, dimensions)
+        return vector.synthetic_vectors(count, dimensions, seed=seed)
+
+    random_pairs = vector.synthetic_vectors(8, 32, seed="pairs")
+    pairs: list[tuple[Any, Any]] = [
+        *VECTOR_PAIRS,
+        *zip(random_pairs[0::2], random_pairs[1::2], strict=True),
+    ]
+    points = vector.synthetic_vectors(24, 8, seed="nearest")
+    query = vector.synthetic_vectors(1, 8, seed="query")[0]
+    ties = [(1.0, 0.0), (0.0, 1.0), (1.0, 0.0), (0.75, 0.75), (2.0, 0.0)]
+    kinds: list[Any] = ["cosine", "l2"]
+    return {
+        "max_dimensions": vector.MAX_DIMENSIONS,
+        "synthetic": [_vector_rows(synthetic(*case)) for case in VECTOR_SYNTHETIC],
+        # Row 1105 of the default seed draws an all-zero vector, which becomes (1.0,).
+        "zero_fallback": _vector_rows(synthetic(1107, 1, None)[1103:]),
+        "digests": [
+            hashlib.sha256(repr(synthetic(*case)).encode()).hexdigest() for case in VECTOR_DIGESTS
+        ],
+        "invalid": [_vector_outcome(name, args) for name, args in VECTOR_INVALID],
+        # [cosine, l2] as repr; any kind but "cosine" is L2.
+        "distances": [
+            [repr(vector.cosine_distance(a, b)), repr(vector.l2_distance(a, b))] for a, b in pairs
+        ],
+        "dispatch": [repr(vector.distance(kind, *pairs[2])) for kind in [*kinds, "other"]],
+        "nearest": {
+            kind: [[index, repr(value)] for index, value in vector.nearest(query, points, 6, kind)]
+            for kind in kinds
+        },
+        "ties": {
+            kind: [index for index, _ in vector.nearest((1.0, 0.0), ties, 4, kind)]
+            for kind in kinds
+        },
+    }
+
+
+def _settings_reports(root: Path) -> dict[str, Any]:
+    """Every settings report above; ``root`` is an empty directory for the file cases."""
+    for name in ("tidb", "mongodb", "gcp", "neon"):
+        (root / name).mkdir()
+    return {
+        "tidb": {name: _tidb_report(*case) for name, case in TIDB_CASES.items()},
+        "tidb_default_database": {
+            name: _tidb_report(*case) for name, case in TIDB_DEFAULT_DATABASE_CASES.items()
+        },
+        "tidb_files": _tidb_files_report(root / "tidb"),
+        "tidb_helpers": [
+            [tidb.cloud_region(host) for host in TIDB_HOSTS],
+            [tidb.mask_user(user) for user in TIDB_USERS],
+            [tidb.user_prefix(user) for user in TIDB_USERS],
+        ],
+        "mongodb": {
+            name: _report(_mongo_render, mongodb.resolve_mongodb, environ=environ, **options)
+            for name, (environ, options) in MONGO_CASES.items()
+        },
+        "mongodb_atlas": {
+            name: _report(
+                lambda api: None if api is None else api.describe(),
+                mongodb.resolve_atlas_api,
+                environ=environ,
+            )
+            for name, environ in MONGO_ATLAS_CASES.items()
+        },
+        "mongodb_files": _mongo_files_report(root / "mongodb"),
+        "motherduck": {
+            name: _report(_motherduck_render, motherduck.resolve_motherduck, environ=environ)
+            for name, environ in MOTHERDUCK_CASES.items()
+        },
+        "motherduck_uris": [_motherduck_uri_report(uri) for uri in MOTHERDUCK_URIS],
+        "motherduck_expiry": {
+            name: _motherduck_expiry(token) for name, token in MOTHERDUCK_EXPIRY_TOKENS.items()
+        },
+        "motherduck_target": {
+            name: _report(list, motherduck.resolve_target, environ=environ)
+            for name, environ in MOTHERDUCK_TARGETS.items()
+        },
+        "gcp": {
+            name: _report(_gcp_render, getattr(gcp, f"resolve_{resolver}"), environ=environ)
+            for name, (resolver, environ) in GCP_CASES.items()
+        },
+        "gcp_files": _gcp_files_report(root / "gcp"),
+        "neon": {name: _neon_report(root / "neon", name) for name in NEON_FILES},
+    }
+
+
+LAB_DEFAULT_DATABASE = "data_platform_lab"
+"""The lab's TiDB ``DEFAULT_DATABASE`` at the source commit; here it is ``None``."""
+
+# Frozen from the lab: _settings_reports(...) and _vector_reports() at SOURCE_COMMIT.
+SETTINGS_REPORTS: dict[str, Any] = {
+    "tidb": {
+        "cloud-writer": {
+            "provider": "tidb-starter",
+            "role": "writer",
+            "host": "tidb-cloud",
+            "region": "aws:example-region-1",
+            "port": 4000,
+            "database": "example_db",
+            "user": "***.dpl_writer",
+            "tls": {
+                "enabled": True,
+                "verify_cert": True,
+                "verify_identity": True,
+                "ca": "system trust store",
+            },
+            "sources": {
+                "TIDB_HOST": "process environment",
+                "TIDB_PORT": "process environment",
+                "TIDB_DATABASE": "process environment",
+                "TIDB_WRITER_USER": "process environment",
+            },
+        },
+        "cloud-alicloud-dev": {
+            "provider": "tidb-starter",
+            "role": "reader",
+            "host": "tidb-cloud",
+            "region": "alicloud:example-region-2",
+            "port": 4000,
+            "database": "example_db",
+            "user": "***.dpl_reader",
+            "tls": {
+                "enabled": True,
+                "verify_cert": True,
+                "verify_identity": True,
+                "ca": "system trust store",
+            },
+            "sources": {
+                "TIDB_HOST": "process environment",
+                "TIDB_DATABASE": "process environment",
+                "TIDB_READER_USER": "process environment",
+            },
+        },
+        "other-host": {
+            "provider": "tidb-starter",
+            "role": "reader",
+            "host": "other",
+            "region": None,
+            "port": 3306,
+            "database": "example_db",
+            "user": "***",
+            "tls": {
+                "enabled": True,
+                "verify_cert": True,
+                "verify_identity": True,
+                "ca": "system trust store",
+            },
+            "sources": {
+                "TIDB_HOST": "process environment",
+                "TIDB_PORT": "process environment",
+                "TIDB_DATABASE": "process environment",
+                "TIDB_READER_USER": "process environment",
+            },
+        },
+        "loopback-without-tls": {
+            "provider": "tidb-starter",
+            "role": "reader",
+            "host": "loopback",
+            "region": None,
+            "port": 4000,
+            "database": "example_db",
+            "user": "***",
+            "tls": {
+                "enabled": False,
+                "verify_cert": False,
+                "verify_identity": False,
+                "ca": "system trust store",
+            },
+            "sources": {
+                "TIDB_HOST": "process environment",
+                "TIDB_PORT": "process environment",
+                "TIDB_DATABASE": "process environment",
+                "TIDB_SSL_VERIFY_CERT": "process environment",
+                "TIDB_SSL_VERIFY_IDENTITY": "process environment",
+                "TIDB_READER_USER": "process environment",
+            },
+        },
+        "loopback-with-tls": {
+            "provider": "tidb-starter",
+            "role": "writer",
+            "host": "loopback",
+            "region": None,
+            "port": 4000,
+            "database": "example_db",
+            "user": "***",
+            "tls": {
+                "enabled": True,
+                "verify_cert": True,
+                "verify_identity": True,
+                "ca": "system trust store",
+            },
+            "sources": {
+                "TIDB_HOST": "process environment",
+                "TIDB_PORT": "process environment",
+                "TIDB_DATABASE": "process environment",
+                "TIDB_SSL_VERIFY_CERT": "process environment",
+                "TIDB_WRITER_USER": "process environment",
+            },
+        },
+        "writer-pair-missing": {
+            "error": "TiDB settings for the writer role are incomplete or invalid.",
+            "missing": ["TIDB_WRITER_USER", "TIDB_WRITER_PASSWORD"],
+            "invalid": [],
+        },
+        "half-set-pair": {
+            "error": "TiDB settings for the reader role are incomplete or invalid.",
+            "missing": ["TIDB_READER_PASSWORD"],
+            "invalid": [],
+        },
+        "administrator-as-writer": {
+            "error": "TiDB settings for the writer role are incomplete or invalid.",
+            "missing": [],
+            "invalid": ["TIDB_WRITER_USER"],
+        },
+        "remote-tls-off": {
+            "error": "TiDB settings for the reader role are incomplete or invalid.",
+            "missing": [],
+            "invalid": ["TIDB_SSL_VERIFY_CERT", "TIDB_SSL_VERIFY_IDENTITY"],
+        },
+        "cloud-user-without-prefix": {
+            "error": "TiDB settings for the reader role are incomplete or invalid.",
+            "missing": [],
+            "invalid": ["TIDB_READER_USER"],
+        },
+        "missing-ca-file": {
+            "error": "TiDB settings for the reader role are incomplete or invalid.",
+            "missing": [],
+            "invalid": ["TIDB_CA_PATH"],
+        },
+        "many-problems": {
+            "error": "TiDB settings for the reader role are incomplete or invalid.",
+            "missing": ["TIDB_READER_USER"],
+            "invalid": ["TIDB_HOST", "TIDB_PORT", "TIDB_DATABASE", "TIDB_SSL_VERIFY_CERT"],
+        },
+    },
+    "tidb_default_database": {
+        "default-database": {
+            "provider": "tidb-starter",
+            "role": "reader",
+            "host": "tidb-cloud",
+            "region": "aws:example-region-1",
+            "port": 4000,
+            "database": "data_platform_lab",
+            "user": "***.dpl_reader",
+            "tls": {
+                "enabled": True,
+                "verify_cert": True,
+                "verify_identity": True,
+                "ca": "system trust store",
+            },
+            "sources": {
+                "TIDB_HOST": "process environment",
+                "TIDB_PORT": "process environment",
+                "TIDB_READER_USER": "process environment",
+            },
+        },
+        "default-database-and-port": {
+            "provider": "tidb-starter",
+            "role": "admin",
+            "host": "tidb-cloud",
+            "region": "aws:example-region-1",
+            "port": 4000,
+            "database": "data_platform_lab",
+            "user": "***.root",
+            "tls": {
+                "enabled": True,
+                "verify_cert": True,
+                "verify_identity": True,
+                "ca": "system trust store",
+            },
+            "sources": {"TIDB_HOST": "process environment", "TIDB_USER": "process environment"},
+        },
+        "nothing-set": {
+            "error": "TiDB settings for the reader role are incomplete or invalid.",
+            "missing": ["TIDB_HOST", "TIDB_READER_USER", "TIDB_READER_PASSWORD"],
+            "invalid": [],
+        },
+    },
+    "tidb_files": {
+        "describe": {
+            "provider": "tidb-starter",
+            "role": "reader",
+            "host": "tidb-cloud",
+            "region": "aws:example-region-1",
+            "port": 4000,
+            "database": "example_override",
+            "user": "***.dpl_reader",
+            "tls": {
+                "enabled": True,
+                "verify_cert": True,
+                "verify_identity": True,
+                "ca": "example-ca.pem",
+            },
+            "sources": {
+                "TIDB_HOST": ".env.tidb",
+                "TIDB_PORT": ".env.tidb",
+                "TIDB_DATABASE": "process environment",
+                "TIDB_CA_PATH": ".env.tidb",
+                "TIDB_READER_USER": ".env.tidb",
+            },
+        },
+        "password_from_local_file": True,
+    },
+    "tidb_helpers": [
+        ["aws:example-region-1", "alicloud:example-region-2", None, None, None, None],
+        ["***.dpl_writer", "***", "***", "***", "***", "***"],
+        ["Ab12Cd34Ef56Gh7", None, None, None, None, None],
+    ],
+    "mongodb": {
+        "canonical": {
+            "describe": {
+                "provider": "mongodb-atlas",
+                "deployment": "atlas",
+                "cluster": "example-cluster",
+                "host": "atlas-srv",
+                "database": "example_db",
+                "user": "***",
+                "tls": True,
+                "uri_source": "MONGODB_HOST + MONGODB_USERNAME + MONGODB_PASSWORD",
+                "sources": {
+                    "MONGODB_HOST": "process environment",
+                    "MONGODB_USERNAME": "process environment",
+                    "MONGODB_DATABASE": "process environment",
+                    "MONGODB_CLUSTER": "process environment",
+                    "MONGODB_URI": "process environment",
+                },
+                "legacy_settings": [],
+            },
+            "client_options": {
+                "connectTimeoutMS": 10000,
+                "serverSelectionTimeoutMS": 10000,
+                "socketTimeoutMS": 30000,
+                "maxPoolSize": 10,
+                "appname": "example-cluster",
+                "retryWrites": True,
+                "retryReads": True,
+                "w": "majority",
+            },
+            "uri": "mongodb+srv://dpl_user:<password>@example-cluster.ab12cd.mongodb.net/",
+        },
+        "canonical-tuned-without-cluster": {
+            "describe": {
+                "provider": "mongodb-atlas",
+                "deployment": "atlas",
+                "cluster": None,
+                "host": "atlas-srv",
+                "database": "example_db",
+                "user": "***",
+                "tls": True,
+                "uri_source": "MONGODB_HOST + MONGODB_USERNAME + MONGODB_PASSWORD",
+                "sources": {
+                    "MONGODB_HOST": "process environment",
+                    "MONGODB_USERNAME": "process environment",
+                    "MONGODB_DATABASE": "process environment",
+                    "MONGODB_URI": "process environment",
+                },
+                "legacy_settings": [],
+            },
+            "client_options": {
+                "connectTimeoutMS": 5000,
+                "serverSelectionTimeoutMS": 5000,
+                "socketTimeoutMS": 600000,
+                "maxPoolSize": 1,
+                "appname": "data-platform-lab",
+                "retryWrites": True,
+                "retryReads": True,
+                "w": "majority",
+            },
+            "uri": "mongodb+srv://dpl_user:<password>@example-cluster.ab12cd.mongodb.net/",
+        },
+        "canonical-with-agreeing-legacy": {
+            "describe": {
+                "provider": "mongodb-atlas",
+                "deployment": "atlas",
+                "cluster": "example-cluster",
+                "host": "atlas-srv",
+                "database": "example_db",
+                "user": "***",
+                "tls": True,
+                "uri_source": "MONGODB_HOST + MONGODB_USERNAME + MONGODB_PASSWORD",
+                "sources": {
+                    "MONGODB_HOST": "process environment",
+                    "MONGODB_USERNAME": "process environment",
+                    "MONGODB_DATABASE": "process environment",
+                    "MONGODB_CLUSTER": "process environment",
+                    "MONGODB_URI": "process environment",
+                    "ONS_PAY_MONGODB_URI": "process environment",
+                    "ONS_PAY_MONGODB_DATABASE": "process environment",
+                },
+                "legacy_settings": ["ONS_PAY_MONGODB_URI", "ONS_PAY_MONGODB_DATABASE"],
+            },
+            "client_options": {
+                "connectTimeoutMS": 10000,
+                "serverSelectionTimeoutMS": 10000,
+                "socketTimeoutMS": 30000,
+                "maxPoolSize": 10,
+                "appname": "example-cluster",
+                "retryWrites": True,
+                "retryReads": True,
+                "w": "majority",
+            },
+            "uri": "mongodb+srv://dpl_user:<password>@example-cluster.ab12cd.mongodb.net/",
+        },
+        "literal-only": {
+            "describe": {
+                "provider": "mongodb-atlas",
+                "deployment": "atlas",
+                "cluster": None,
+                "host": "atlas-srv",
+                "database": "example_db",
+                "user": "***",
+                "tls": True,
+                "uri_source": "MONGODB_URI",
+                "sources": {"MONGODB_URI": "process environment"},
+                "legacy_settings": [],
+            },
+            "client_options": {
+                "connectTimeoutMS": 10000,
+                "serverSelectionTimeoutMS": 10000,
+                "socketTimeoutMS": 30000,
+                "maxPoolSize": 10,
+                "appname": "data-platform-lab",
+                "retryWrites": True,
+                "retryReads": True,
+                "w": "majority",
+            },
+            "uri": "mongodb+srv://dpl_user:<password>@example-cluster.ab12cd.mongodb.net/example_db?retryWrites=true",
+        },
+        "legacy-local": {
+            "describe": {
+                "provider": "mongodb",
+                "deployment": "local",
+                "cluster": None,
+                "host": "local",
+                "database": "local_test",
+                "user": None,
+                "tls": False,
+                "uri_source": "ONS_PAY_MONGODB_URI",
+                "sources": {
+                    "ONS_PAY_MONGODB_URI": "process environment",
+                    "ONS_PAY_MONGODB_DATABASE": "process environment",
+                },
+                "legacy_settings": ["ONS_PAY_MONGODB_URI", "ONS_PAY_MONGODB_DATABASE"],
+            },
+            "client_options": {
+                "connectTimeoutMS": 10000,
+                "serverSelectionTimeoutMS": 10000,
+                "socketTimeoutMS": 30000,
+                "maxPoolSize": 10,
+                "appname": "data-platform-lab",
+                "retryWrites": True,
+                "retryReads": True,
+                "w": "majority",
+            },
+            "uri": "mongodb://127.0.0.1:27017",
+        },
+        "compose-service": {
+            "describe": {
+                "provider": "mongodb",
+                "deployment": "local",
+                "cluster": None,
+                "host": "local",
+                "database": "example_db",
+                "user": None,
+                "tls": False,
+                "uri_source": "MONGODB_URI",
+                "sources": {"MONGODB_URI": "process environment"},
+                "legacy_settings": [],
+            },
+            "client_options": {
+                "connectTimeoutMS": 10000,
+                "serverSelectionTimeoutMS": 10000,
+                "socketTimeoutMS": 30000,
+                "maxPoolSize": 10,
+                "appname": "data-platform-lab",
+                "retryWrites": True,
+                "retryReads": True,
+                "w": "majority",
+            },
+            "uri": "mongodb://mongodb:27017/example_db?tls=true",
+        },
+        "nothing-set": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": ["MONGODB_HOST", "MONGODB_USERNAME", "MONGODB_PASSWORD", "MONGODB_DATABASE"],
+            "invalid": [],
+        },
+        "unknown-template-reference": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["MONGODB_URI"],
+        },
+        "literal-other-host": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["MONGODB_URI"],
+        },
+        "literal-other-database": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["MONGODB_DATABASE", "MONGODB_URI"],
+        },
+        "legacy-other-user": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["ONS_PAY_MONGODB_URI"],
+        },
+        "legacy-other-database": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["MONGODB_DATABASE", "ONS_PAY_MONGODB_DATABASE"],
+        },
+        "legacy-refused": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": ["MONGODB_HOST", "MONGODB_USERNAME", "MONGODB_PASSWORD"],
+            "invalid": ["ONS_PAY_MONGODB_URI"],
+        },
+        "half-set-credentials": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": ["MONGODB_PASSWORD"],
+            "invalid": [],
+        },
+        "reserved-database": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["MONGODB_DATABASE"],
+        },
+        "not-an-atlas-host": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["MONGODB_HOST"],
+        },
+        "malformed-cluster-and-numbers": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["MONGODB_CLUSTER", "MONGODB_CONNECT_TIMEOUT_MS", "MONGODB_MAX_POOL_SIZE"],
+        },
+        "atlas-without-tls": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["MONGODB_URI"],
+        },
+        "unknown-host": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["MONGODB_URI"],
+        },
+        "local-refused-when-atlas-required": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["ONS_PAY_MONGODB_URI"],
+        },
+        "malformed-uri": {
+            "error": "MongoDB settings are incomplete, invalid or conflicting.",
+            "missing": ["MONGODB_HOST", "MONGODB_USERNAME", "MONGODB_PASSWORD"],
+            "invalid": ["MONGODB_URI"],
+        },
+    },
+    "mongodb_atlas": {
+        "complete": {"project_id": "configured", "cluster": "example-cluster", "client": "***"},
+        "nothing-set": None,
+        "project-only": {
+            "error": "Atlas Administration API settings are incomplete or invalid.",
+            "missing": [
+                "MONGODB_ATLAS_CLIENT_ID",
+                "MONGODB_ATLAS_CLIENT_SECRET",
+                "MONGODB_CLUSTER",
+            ],
+            "invalid": [],
+        },
+        "malformed": {
+            "error": "Atlas Administration API settings are incomplete or invalid.",
+            "missing": [],
+            "invalid": [
+                "MONGODB_ATLAS_PROJECT_ID",
+                "MONGODB_ATLAS_CLIENT_SECRET",
+                "MONGODB_CLUSTER",
+            ],
+        },
+    },
+    "mongodb_files": {
+        "provider": "mongodb-atlas",
+        "deployment": "atlas",
+        "cluster": "example-cluster",
+        "host": "atlas-srv",
+        "database": "example_override",
+        "user": "***",
+        "tls": True,
+        "uri_source": "MONGODB_HOST + MONGODB_USERNAME + MONGODB_PASSWORD",
+        "sources": {
+            "MONGODB_HOST": ".env.mongodb",
+            "MONGODB_USERNAME": ".env.mongodb",
+            "MONGODB_DATABASE": "process environment",
+            "MONGODB_CLUSTER": ".env.mongodb",
+            "MONGODB_URI": ".env.mongodb",
+        },
+        "legacy_settings": [],
+    },
+    "motherduck": {
+        "complete": {
+            "describe": {
+                "provider": "motherduck",
+                "organization": "example_org",
+                "database": "example_db",
+                "schema": "main",
+                "token": "***",
+                "token_expiry": {"status": "unknown", "expires_at": None},
+                "sources": {
+                    "MOTHERDUCK_TOKEN": "process environment",
+                    "MOTHERDUCK_ORGANIZATION": "process environment",
+                    "MOTHERDUCK_DATABASE": "process environment",
+                    "MOTHERDUCK_SCHEMA": "process environment",
+                },
+            },
+            "uris": ["md:example_db?saas_mode=true", "md:example_db", "md:?saas_mode=true", "md:"],
+            "connection_config": {
+                "motherduck_token": "<token>",
+                "custom_user_agent": "data-platform-lab",
+            },
+            "token_in_config": True,
+        },
+        "defaults-with-expiring-token": {
+            "describe": {
+                "provider": "motherduck",
+                "organization": None,
+                "database": "example_db",
+                "schema": "main",
+                "token": "***",
+                "token_expiry": {"status": "expires", "expires_at": "2030-03-17T17:46:40+00:00"},
+                "sources": {
+                    "MOTHERDUCK_TOKEN": "process environment",
+                    "MOTHERDUCK_DATABASE": "process environment",
+                },
+            },
+            "uris": ["md:example_db?saas_mode=true", "md:example_db", "md:?saas_mode=true", "md:"],
+            "connection_config": {
+                "motherduck_token": "<token>",
+                "custom_user_agent": "data-platform-lab",
+            },
+            "token_in_config": True,
+        },
+        "literal-uri": {
+            "describe": {
+                "provider": "motherduck",
+                "organization": "example_org",
+                "database": "example_db",
+                "schema": "main",
+                "token": "***",
+                "token_expiry": {"status": "unknown", "expires_at": None},
+                "sources": {
+                    "MOTHERDUCK_TOKEN": "process environment",
+                    "MOTHERDUCK_ORGANIZATION": "process environment",
+                    "MOTHERDUCK_DATABASE": "process environment",
+                    "MOTHERDUCK_SCHEMA": "process environment",
+                    "MOTHERDUCK_URI": "process environment",
+                },
+            },
+            "uris": ["md:example_db?saas_mode=true", "md:example_db", "md:?saas_mode=true", "md:"],
+            "connection_config": {
+                "motherduck_token": "<token>",
+                "custom_user_agent": "data-platform-lab",
+            },
+            "token_in_config": True,
+        },
+        "token-missing": {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": ["MOTHERDUCK_TOKEN"],
+            "invalid": [],
+        },
+        "token-malformed": {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_TOKEN"],
+        },
+        "database-reserved": {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_DATABASE"],
+        },
+        "database-as-uri": {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_DATABASE"],
+        },
+        "schema-reserved": {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_SCHEMA"],
+        },
+        "organization-malformed": {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_ORGANIZATION"],
+        },
+        "everything-missing": {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": ["MOTHERDUCK_TOKEN", "MOTHERDUCK_DATABASE"],
+            "invalid": [],
+        },
+    },
+    "motherduck_uris": [
+        "md:example_db?saas_mode=true",
+        "md:example_db?saas_mode=true",
+        "md:example_db?saas_mode=true",
+        "md:example_db?saas_mode=true",
+        "md:example_db?saas_mode=true",
+        {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_URI"],
+        },
+        {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_URI"],
+        },
+        {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_URI"],
+        },
+        {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_URI"],
+        },
+        {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_URI"],
+        },
+        {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_URI"],
+        },
+        {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_URI"],
+        },
+        {
+            "error": "MotherDuck settings are incomplete, invalid or unsafe.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_URI"],
+        },
+    ],
+    "motherduck_expiry": {
+        "expiring": {"status": "expires", "expires_at": "2030-03-17T17:46:40+00:00"},
+        "without-expiry": {"status": "no-expiry-claim", "expires_at": None},
+        "text-expiry": {"status": "unknown", "expires_at": None},
+        "boolean-expiry": {"status": "unknown", "expires_at": None},
+        "float-expiry": {"status": "unknown", "expires_at": None},
+        "overflowing-expiry": {"status": "unknown", "expires_at": None},
+        "list-claims": {"status": "unknown", "expires_at": None},
+        "not-a-jwt": {"status": "unknown", "expires_at": None},
+    },
+    "motherduck_target": {
+        "database-and-schema": ["example_db", "Analytics"],
+        "nothing-set": {
+            "error": "The MotherDuck target is incomplete or invalid.",
+            "missing": ["MOTHERDUCK_DATABASE"],
+            "invalid": [],
+        },
+        "reserved": {
+            "error": "The MotherDuck target is incomplete or invalid.",
+            "missing": [],
+            "invalid": ["MOTHERDUCK_DATABASE", "MOTHERDUCK_SCHEMA"],
+        },
+    },
+    "gcp": {
+        "project-explicit-policy": {
+            "describe": {
+                "project": "example-project-1",
+                "project_number": "123456789012",
+                "auth_mode": "workload-identity",
+                "allow_billing": True,
+                "allow_billing_note": "application policy, not a Google Cloud spending limit",
+            }
+        },
+        "project-missing": {
+            "error": "Google Cloud project settings are incomplete or invalid.",
+            "missing": ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_NUMBER"],
+            "invalid": [],
+        },
+        "project-malformed": {
+            "error": "Google Cloud project settings are incomplete or invalid.",
+            "missing": [],
+            "invalid": [
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_PROJECT_NUMBER",
+                "GCP_AUTH_MODE",
+                "GCP_ALLOW_BILLING",
+            ],
+        },
+        "bigquery-defaults": {
+            "describe": {
+                "project": "example-project-1",
+                "project_number": "123456789012",
+                "auth_mode": "adc",
+                "allow_billing": False,
+                "allow_billing_note": "application policy, not a Google Cloud spending limit",
+                "dataset": "example_dataset",
+                "location": "US",
+                "mode": "sandbox",
+                "max_bytes_billed": 10485760,
+                "sources": {
+                    "GOOGLE_CLOUD_PROJECT": "process environment",
+                    "GOOGLE_CLOUD_PROJECT_NUMBER": "process environment",
+                    "GCP_AUTH_MODE": "process environment",
+                    "GCP_ALLOW_BILLING": "process environment",
+                    "BIGQUERY_DATASET": "process environment",
+                    "BIGQUERY_LOCATION": "process environment",
+                },
+            },
+            "dataset_ref": "example-project-1.example_dataset",
+            "sandbox": True,
+        },
+        "bigquery-standard": {
+            "describe": {
+                "project": "example-project-1",
+                "project_number": "123456789012",
+                "auth_mode": "adc",
+                "allow_billing": True,
+                "allow_billing_note": "application policy, not a Google Cloud spending limit",
+                "dataset": "example_dataset",
+                "location": "europe-west2",
+                "mode": "standard",
+                "max_bytes_billed": 1099511627776,
+                "sources": {
+                    "GOOGLE_CLOUD_PROJECT": "process environment",
+                    "GOOGLE_CLOUD_PROJECT_NUMBER": "process environment",
+                    "GCP_AUTH_MODE": "process environment",
+                    "GCP_ALLOW_BILLING": "process environment",
+                    "BIGQUERY_DATASET": "process environment",
+                    "BIGQUERY_LOCATION": "process environment",
+                    "BIGQUERY_MODE": "process environment",
+                    "BIGQUERY_MAX_BYTES_BILLED": "process environment",
+                },
+            },
+            "dataset_ref": "example-project-1.example_dataset",
+            "sandbox": False,
+        },
+        "bigquery-standard-without-billing": {
+            "error": "BigQuery settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["BIGQUERY_MODE", "GCP_ALLOW_BILLING"],
+        },
+        "bigquery-malformed": {
+            "error": "BigQuery settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": [
+                "BIGQUERY_DATASET",
+                "BIGQUERY_LOCATION",
+                "BIGQUERY_MODE",
+                "BIGQUERY_MAX_BYTES_BILLED",
+            ],
+        },
+        "bigquery-zero-bytes": {
+            "error": "BigQuery settings are incomplete, invalid or conflicting.",
+            "missing": [],
+            "invalid": ["BIGQUERY_MAX_BYTES_BILLED"],
+        },
+        "firestore-blank-database": {
+            "describe": {
+                "project": "example-project-1",
+                "project_number": "123456789012",
+                "auth_mode": "adc",
+                "allow_billing": False,
+                "allow_billing_note": "application policy, not a Google Cloud spending limit",
+                "database": "(default)",
+                "location": "nam5",
+                "sources": {
+                    "GOOGLE_CLOUD_PROJECT": "process environment",
+                    "GOOGLE_CLOUD_PROJECT_NUMBER": "process environment",
+                    "GCP_AUTH_MODE": "process environment",
+                    "GCP_ALLOW_BILLING": "process environment",
+                    "FIRESTORE_LOCATION": "process environment",
+                },
+            }
+        },
+        "firestore-malformed": {
+            "error": "Firestore settings are incomplete or invalid.",
+            "missing": [],
+            "invalid": ["FIRESTORE_DATABASE", "FIRESTORE_LOCATION"],
+        },
+        "firestore-location-missing": {
+            "error": "Firestore settings are incomplete or invalid.",
+            "missing": ["FIRESTORE_LOCATION"],
+            "invalid": [],
+        },
+        "federation": {
+            "describe": {
+                "provider": "projects/123456789012/locations/global/workloadIdentityPools/example-pool/providers/example-provider",  # noqa: E501
+                "service_account": "example-ci@example-project-1.iam.gserviceaccount.com",
+            },
+            "pool": "example-pool",
+            "provider_id": "example-provider",
+        },
+        "federation-other-project-number": {
+            "error": "Workload Identity Federation settings are incomplete or conflicting.",
+            "missing": [],
+            "invalid": ["GCP_WORKLOAD_IDENTITY_PROVIDER", "GOOGLE_CLOUD_PROJECT_NUMBER"],
+        },
+        "federation-other-project": {
+            "error": "Workload Identity Federation settings are incomplete or conflicting.",
+            "missing": [],
+            "invalid": ["GCP_SERVICE_ACCOUNT", "GOOGLE_CLOUD_PROJECT"],
+        },
+        "federation-malformed": {
+            "error": "Workload Identity Federation settings are incomplete or conflicting.",
+            "missing": [],
+            "invalid": ["GCP_WORKLOAD_IDENTITY_PROVIDER", "GCP_SERVICE_ACCOUNT"],
+        },
+        "federation-missing": {
+            "error": "Workload Identity Federation settings are incomplete or conflicting.",
+            "missing": ["GCP_WORKLOAD_IDENTITY_PROVIDER", "GCP_SERVICE_ACCOUNT"],
+            "invalid": [],
+        },
+        "inactive": {
+            "describe": {
+                "gcs": {"status": "inactive", "bucket": "example-bucket", "location": "us-east1"},
+                "biglake": {"status": "inactive", "catalog": "example_catalog"},
+                "pubsub": {"status": "inactive", "topic": "example-topic"},
+            }
+        },
+        "inactive-malformed": {
+            "error": "Inactive Google Cloud service settings are invalid.",
+            "missing": [],
+            "invalid": ["GCS_BUCKET", "GCS_LOCATION", "PUBSUB_TOPIC"],
+        },
+    },
+    "gcp_files": {
+        "describe": {
+            "project": "example-project-1",
+            "project_number": "123456789012",
+            "auth_mode": "adc",
+            "allow_billing": True,
+            "allow_billing_note": "application policy, not a Google Cloud spending limit",
+            "database": "example-db",
+            "location": "nam5",
+            "sources": {
+                "GOOGLE_CLOUD_PROJECT": ".env.gcp",
+                "GOOGLE_CLOUD_PROJECT_NUMBER": ".env.gcp",
+                "GCP_ALLOW_BILLING": "process environment",
+                "FIRESTORE_DATABASE": ".env.local",
+                "FIRESTORE_LOCATION": ".env.gcp",
+            },
+        },
+        "credential_like_names": ["GCP_PRIVATE_KEY", "GOOGLE_APPLICATION_CREDENTIALS"],
+        "credential_like_names_without_root": [],
+    },
+    "neon": {
+        "both-urls": [
+            ["DATABASE_URL_UNPOOLED", "postgresql://db.example.org/direct"],
+            ["DATABASE_URL", "postgresql://db.example.org/pooled"],
+        ],
+        "pooled-only": [["DATABASE_URL", "postgresql://db.example.org/pooled"]],
+        "no-urls": [],
+        "missing": ["Cannot read the selected Neon environment file.", True],
+        "unterminated": [
+            "Invalid Neon environment file: .env.unterminated:1: unterminated quoted value.",
+            True,
+        ],
+        "duplicate": [
+            "Invalid Neon environment file: .env.duplicate:2: duplicate setting DATABASE_URL.",
+            True,
+        ],
+        "export-prefix": [["DATABASE_URL", "x"]],
+    },
+}
+VECTOR_REPORTS: dict[str, Any] = {
+    "max_dimensions": 16383,
+    "synthetic": [
+        [[974]],
+        [[974, 809, 584, -848], [487, 272, -361, 905], [-76, 536, -4, 287]],
+        [
+            [518, 702, 85, -291, 625, 378, -280, -630],
+            [490, 340, 561, -11, 909, 919, -534, -289],
+            [683, 191, 183, -432, 661, 1007, -197, -992],
+            [-463, 38, 663, 328, 604, -971, -768, -1020],
+        ],
+        [[372, 226, 345], [514, 464, 658]],
+        [[417, 331, -150, 1004, 861], [-486, -230, -404, -541, 351]],
+    ],
+    "zero_fallback": [[-8], [-310], [1024], [462]],
+    "digests": [
+        "a4bed6825e4a4c89b02b2694e1bfd08290245ef1f859ea8bc9ad7c6bc4405bb0",
+        "bf5c188f05f5c1eb855cbf22d413a93e0af2547486b738e49f6fd08ce6168885",
+        "5c1f7f9b7295c0f9195e4c57798fcb53ed929f7f0e8de5dbb15f374adce04e2b",
+    ],
+    "invalid": [
+        ["ValueError", "count must be 1 to 100000."],
+        ["ValueError", "count must be 1 to 100000."],
+        ["ValueError", "Dimensions must be 1 to 16383."],
+        ["ValueError", "Dimensions must be 1 to 16383."],
+        ["ValueError", "Dimensions must be 1 to 16383."],
+        ["ValueError", "Dimensions must be 1 to 16383."],
+        ["ok", 16383],
+        ["ValueError", "A vector needs 1 to 16383 dimensions."],
+        ["ok", [1.0, 2.5, -0.0]],
+        ["ValueError", "Vector components must be finite."],
+        ["ValueError", "Vector components must be finite."],
+        ["ValueError", "Vector components must be numbers."],
+        ["ValueError", "Vector components must be numbers."],
+        ["ValueError", "A vector needs 1 to 16383 dimensions."],
+        ["ValueError", "Cosine distance is undefined for a zero vector."],
+        ["ValueError", "Vectors differ in dimension."],
+        ["ValueError", "Vectors differ in dimension."],
+        ["ValueError", "k must be between 1 and the number of vectors."],
+        ["ValueError", "k must be between 1 and the number of vectors."],
+    ],
+    "distances": [
+        ["1.0", "1.4142135623730951"],
+        ["2.220446049250313e-16", "1.4142135623730951"],
+        ["1.7142857142857144", "6.928203230275509"],
+        ["1.7816856988743053", "2.2672946434021317"],
+        ["1.31260429915366", "5.441149309148147"],
+        ["1.0339252294252455", "4.67634690001551"],
+        ["1.1019774797964683", "4.616686592104957"],
+        ["0.9951122021453269", "4.247705401146218"],
+    ],
+    "dispatch": ["1.7142857142857144", "6.928203230275509", "6.928203230275509"],
+    "nearest": {
+        "cosine": [
+            [4, "0.4147468691918358"],
+            [20, "0.5866387738120671"],
+            [18, "0.5998163691668238"],
+            [22, "0.6651398156631698"],
+            [23, "0.6896650739425996"],
+            [6, "0.7294173406078871"],
+        ],
+        "l2": [
+            [4, "1.5679902322815258"],
+            [6, "1.5825058966793464"],
+            [20, "1.6127287354989988"],
+            [22, "1.6455504097787605"],
+            [23, "1.6846022981564823"],
+            [18, "1.6943947553731784"],
+        ],
+    },
+    "ties": {"cosine": [0, 2, 4, 3], "l2": [0, 2, 3, 4]},
+}
+
+
+def _frozen(actual: object, expected: object) -> None:
+    """Equal as the JSON the lab prints: values, key order, and the sign of zero."""
+    assert json.loads(json.dumps(actual)) == expected
+    assert json.dumps(actual) == json.dumps(expected)
+
+
+@pytest.fixture(scope="module")
+def settings_reports(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    """The reports of this package's own code, with its public TiDB default (``None``)."""
+    assert tidb.DEFAULT_DATABASE is None
+    return _settings_reports(tmp_path_factory.mktemp("settings"))
+
+
+@pytest.mark.parametrize("group", sorted(set(SETTINGS_REPORTS) - {"tidb_default_database"}))
+def test_settings_reports_are_frozen(settings_reports: dict[str, Any], group: str) -> None:
+    _frozen(settings_reports[group], SETTINGS_REPORTS[group])
+
+
+def test_tidb_default_database_reports_match_the_lab_in_lab_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the lab's default set, as the lab will set it, the output is the lab's own."""
+    monkeypatch.setattr(tidb, "DEFAULT_DATABASE", LAB_DEFAULT_DATABASE)
+    reports = {name: _tidb_report(*case) for name, case in TIDB_DEFAULT_DATABASE_CASES.items()}
+    _frozen(reports, SETTINGS_REPORTS["tidb_default_database"])
+
+
+# Without a default, the same environments name TIDB_DATABASE as missing: (role, missing).
+TIDB_WITHOUT_DEFAULT: dict[str, tuple[str, list[str]]] = {
+    "default-database": ("reader", ["TIDB_DATABASE"]),
+    "default-database-and-port": ("admin", ["TIDB_DATABASE"]),
+    "nothing-set": (
+        "reader",
+        ["TIDB_HOST", "TIDB_DATABASE", "TIDB_READER_USER", "TIDB_READER_PASSWORD"],
+    ),
+}
+
+
+def test_without_a_default_tidb_database_is_reported_missing(
+    settings_reports: dict[str, Any],
+) -> None:
+    """The one deliberate difference from the lab: its default database is not built in."""
+    assert set(TIDB_WITHOUT_DEFAULT) == set(TIDB_DEFAULT_DATABASE_CASES)
+    for name, (role, missing) in TIDB_WITHOUT_DEFAULT.items():
+        expected = {
+            "error": f"TiDB settings for the {role} role are incomplete or invalid.",
+            "missing": missing,
+            "invalid": [],
+        }
+        _frozen(settings_reports["tidb_default_database"][name], expected)
+
+
+def test_vector_reports_are_frozen() -> None:
+    _frozen(_vector_reports(), VECTOR_REPORTS)
+
+
+def test_every_settings_case_is_frozen() -> None:
+    assert set(SETTINGS_REPORTS["tidb"]) == set(TIDB_CASES)
+    assert set(SETTINGS_REPORTS["tidb_default_database"]) == set(TIDB_DEFAULT_DATABASE_CASES)
+    assert set(SETTINGS_REPORTS["mongodb"]) == set(MONGO_CASES)
+    assert set(SETTINGS_REPORTS["mongodb_atlas"]) == set(MONGO_ATLAS_CASES)
+    assert set(SETTINGS_REPORTS["motherduck"]) == set(MOTHERDUCK_CASES)
+    assert len(SETTINGS_REPORTS["motherduck_uris"]) == len(MOTHERDUCK_URIS)
+    assert set(SETTINGS_REPORTS["motherduck_expiry"]) == set(MOTHERDUCK_EXPIRY_TOKENS)
+    assert set(SETTINGS_REPORTS["motherduck_target"]) == set(MOTHERDUCK_TARGETS)
+    assert set(SETTINGS_REPORTS["gcp"]) == set(GCP_CASES)
+    assert set(SETTINGS_REPORTS["neon"]) == set(NEON_FILES)
+
+
+# Kafka streaming and PostgreSQL run metadata.
+#
+# The scenarios below drive streaming.kafka and relational.postgresql.run_metadata against
+# recording stand-ins for the confluent_kafka module and for psycopg and its connection. Each case
+# is a log, in order, of every call the adapter makes on the stand-ins (arguments shown by repr)
+# and of what each step returned or raised. The same code was run against the lab's
+# broker/kafka.py and metadata/postgres.py at SOURCE_COMMIT, and the logs it produced there are
+# frozen in KAFKA_FROZEN and RUN_METADATA_FROZEN.
+
+
+class _Shown:
+    """A recorded value whose ``repr`` is ``text``."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __repr__(self) -> str:
+        return self.text
+
+
+def _plain(value: Any) -> Any:
+    """A call argument as recorded: containers element-wise, callables as a marker."""
+    if isinstance(value, _TopicPartition):
+        return _Shown(f"TopicPartition({value.topic!r}, {value.partition!r}, {value.offset!r})")
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_plain(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if callable(value):
+        return _Shown("<callable>")
+    return value
+
+
+def _shown(value: Any) -> str:
+    """``repr``, except for objects without one of their own (no memory addresses)."""
+    shown = repr(value)
+    return f"<{type(value).__name__}>" if shown == object.__repr__(value) else shown
+
+
+class _Log:
+    """Records every call made on a stand-in, and every outcome, in order, as strings.
+
+    ``calls`` keeps the same calls unformatted, as ``(name, args, kwargs)``.
+    """
+
+    def __init__(self) -> None:
+        self.log: list[str] = []
+        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self.failures: dict[str, Exception] = {}
+
+    def record(self, name: str, *args: Any, **kwargs: Any) -> None:
+        shown = [repr(_plain(item)) for item in args]
+        shown += [f"{key}={_plain(item)!r}" for key, item in kwargs.items()]
+        self.log.append(f"{name}({', '.join(shown)})")
+        self.calls.append((name, args, kwargs))
+        failure = self.failures.get(name)
+        if failure is not None:
+            raise failure
+
+    def step(self, function: Callable[[], Any]) -> Any:
+        """Run ``function`` and log what it returned or raised; ``None`` if it raised."""
+        try:
+            result = function()
+        except Exception as error:
+            cause = error.__cause__
+            raised = f"raised {type(error).__name__}: {error}"
+            self.log.append(raised if cause is None else f"{raised} (from {type(cause).__name__})")
+            return None
+        self.log.append(f"returned {_shown(result)}")
+        return result
+
+    def importer(self, provided: object | None) -> Callable[..., Any]:
+        """A replacement for the module global ``import_module`` that returns ``provided``."""
+
+        def import_module(*args: Any, **kwargs: Any) -> Any:
+            self.record("import_module", *args, **kwargs)
+            if provided is None:
+                raise ModuleNotFoundError(f"No module named {args[0]!r}")
+            return provided
+
+        return import_module
+
+
+@contextmanager
+def _patched(module: Any, import_module: Callable[..., Any]) -> Iterator[None]:
+    original = module.import_module
+    module.import_module = import_module
+    try:
+        yield
+    finally:
+        module.import_module = original
+
+
+# Kafka: a recording stand-in for the confluent_kafka module.
+
+KAFKA_BOOTSTRAP = "localhost:9092"
+
+PUBLISHED: list[tuple[tuple[Any, ...], dict[str, Any]]] = [
+    (("events", b"payload"), {}),
+    (("events", b"payload"), {"key": b"key"}),
+    (("events", b"payload", b"positional-key"), {}),
+    ((" padded ", b""), {}),
+    (("sensor-events", b'{"event_id":"e-1","value":1.5}'), {"key": b"e-1"}),
+    (("events", b"\x00\x7f\x80\xff"), {"key": b""}),
+]
+"""Arguments of each ``publish`` call in the ``publish`` scenario."""
+
+
+class _TopicPartition:
+    def __init__(self, topic: str, partition: int, offset: int) -> None:
+        self.topic, self.partition, self.offset = topic, partition, offset
+
+
+class _KafkaMessage:
+    def __init__(
+        self,
+        topic: str,
+        partition: int,
+        offset: int,
+        key: bytes | None,
+        value: bytes | bytearray | None,
+        error: object | None = None,
+    ) -> None:
+        self._fields = (topic, partition, offset, key, value, error)
+
+    def topic(self) -> str:
+        return self._fields[0]
+
+    def partition(self) -> int:
+        return self._fields[1]
+
+    def offset(self) -> int:
+        return self._fields[2]
+
+    def key(self) -> bytes | None:
+        return self._fields[3]
+
+    def value(self) -> bytes | bytearray | None:
+        return self._fields[4]
+
+    def error(self) -> object | None:
+        return self._fields[5]
+
+
+class _FakeKafka(_Log):
+    """Producer, Consumer and TopicPartition, recording every call into one log."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.delivery_error: object | None = None
+        self.pending = 0
+        self.polled: list[_KafkaMessage | None] = []
+
+    def Producer(self, *args: Any, **kwargs: Any) -> _FakeKafka:
+        self.record("Producer", *args, **kwargs)
+        return self
+
+    def Consumer(self, *args: Any, **kwargs: Any) -> _FakeKafka:
+        self.record("Consumer", *args, **kwargs)
+        return self
+
+    def TopicPartition(self, *args: Any, **kwargs: Any) -> _TopicPartition:
+        self.record("TopicPartition", *args, **kwargs)
+        return _TopicPartition(*args, **kwargs)
+
+    def produce(self, *args: Any, **kwargs: Any) -> None:
+        self.record("produce", *args, **kwargs)
+        kwargs["callback"](self.delivery_error, None)
+
+    def flush(self, *args: Any, **kwargs: Any) -> int:
+        self.record("flush", *args, **kwargs)
+        return self.pending
+
+    def subscribe(self, *args: Any, **kwargs: Any) -> None:
+        self.record("subscribe", *args, **kwargs)
+
+    def poll(self, *args: Any, **kwargs: Any) -> _KafkaMessage | None:
+        self.record("poll", *args, **kwargs)
+        return self.polled.pop(0) if self.polled else None
+
+    def commit(self, *args: Any, **kwargs: Any) -> None:
+        self.record("commit", *args, **kwargs)
+
+    def close(self, *args: Any, **kwargs: Any) -> None:
+        self.record("close", *args, **kwargs)
+
+
+def _kafka_log(
+    module: Any,
+    act: Callable[[_FakeKafka, Any], Any],
+    kafka: _FakeKafka | None = None,
+    provided: object | None = "fake",
+    bootstrap_servers: str = KAFKA_BOOTSTRAP,
+    construction: bool = False,
+) -> list[str]:
+    """Build a broker over ``provided`` (the fake by default), then run ``act(kafka, broker)``.
+
+    The calls that build a working broker are logged only with ``construction``: the
+    ``publish`` and ``consume`` scenarios record them once for all cases.
+    """
+    kafka = kafka or _FakeKafka()
+    module_object = kafka if provided == "fake" else provided
+    with _patched(module, kafka.importer(module_object)):
+        broker = kafka.step(lambda: module.KafkaEventBroker(bootstrap_servers))
+    if broker is not None:
+        if not construction:
+            kafka.log.clear()
+        act(kafka, broker)
+    return kafka.log
+
+
+def _one(act: Callable[[Any], Any]) -> Callable[[_FakeKafka, Any], Any]:
+    """A case of a single step."""
+    return lambda kafka, broker: kafka.step(lambda: act(broker))
+
+
+def _after_consuming(act: Callable[[Any], Any]) -> Callable[[_FakeKafka, Any], Any]:
+    """A case that consumes one message first."""
+
+    def run(kafka: _FakeKafka, broker: Any) -> None:
+        kafka.step(lambda: broker.consume_one("events", "example-group"))
+        kafka.step(lambda: act(broker))
+
+    return run
+
+
+def kafka_publish(module: Any) -> dict[str, list[str]]:
+    """Producer configuration and the exact produce and flush calls of each publish."""
+
+    def publish_all(kafka: _FakeKafka, broker: Any) -> None:
+        for args, kwargs in PUBLISHED:
+            kafka.step(partial(broker.publish, *args, **kwargs))
+        kafka.step(broker.close)
+
+    return {"publish": _kafka_log(module, publish_all, construction=True)}
+
+
+def kafka_consume(module: Any) -> dict[str, list[str]]:
+    """Consumer configuration, poll timeouts, the messages built and the offsets committed."""
+    kafka = _FakeKafka()
+    kafka.polled = [
+        _KafkaMessage("events", 3, 41, b"k", b"v"),
+        None,
+        _KafkaMessage("other-events", 0, 0, None, bytearray(b"from-bytearray")),
+    ]
+
+    def consume_all(kafka: _FakeKafka, broker: Any) -> None:
+        kafka.step(lambda: broker.consume_one("events", "example-group"))
+        kafka.step(lambda: broker.acknowledge(module.BrokerMessage("events", 3, 41, b"k", b"v")))
+        kafka.step(lambda: broker.consume_one("events", "example-group", 2.5))
+        last = kafka.step(
+            lambda: broker.consume_one("other-events", "another-group", timeout_seconds=0.5)
+        )
+        kafka.step(lambda: broker.acknowledge(last))
+        kafka.step(broker.close)
+        kafka.step(lambda: broker.acknowledge(last))
+
+    return {"consume": _kafka_log(module, consume_all, kafka, construction=True)}
+
+
+def kafka_errors(module: Any) -> dict[str, list[str]]:
+    """Validation messages and how every client failure is classified."""
+
+    def fake(*polled: _KafkaMessage, **failures: Exception) -> _FakeKafka:
+        kafka = _FakeKafka()
+        kafka.polled = list(polled)
+        kafka.failures.update(failures)
+        return kafka
+
+    message = _KafkaMessage("events", 0, 1, b"k", b"v")
+    delivery = fake()
+    delivery.delivery_error = "delivery failed"
+    pending = fake()
+    pending.pending = 1
+    stale = module.BrokerMessage("events", 0, 1, b"k", b"v")
+    consume = _one(lambda broker: broker.consume_one("events", "example-group"))
+
+    def build(kafka: _FakeKafka, broker: Any) -> None:
+        """Nothing beyond building the broker."""
+
+    return {
+        "empty bootstrap servers": _kafka_log(module, build, bootstrap_servers="  "),
+        "missing confluent_kafka": _kafka_log(module, build, provided=None),
+        "incomplete confluent_kafka": _kafka_log(
+            module, build, provided=SimpleNamespace(Producer=dict, Consumer=dict)
+        ),
+        "producer construction fails": _kafka_log(
+            module, build, fake(Producer=OSError("no brokers"))
+        ),
+        "empty topic": _kafka_log(module, _one(lambda broker: broker.publish(" ", b"payload"))),
+        "text value": _kafka_log(module, _one(lambda broker: broker.publish("events", "value"))),
+        "text key": _kafka_log(module, _one(lambda broker: broker.publish("events", b"v", "k"))),
+        "produce fails": _kafka_log(
+            module,
+            _one(lambda broker: broker.publish("events", b"payload")),
+            fake(produce=OSError("broker unavailable")),
+        ),
+        "delivery fails": _kafka_log(
+            module, _one(lambda broker: broker.publish("events", b"x")), delivery
+        ),
+        "delivery times out": _kafka_log(
+            module, _one(lambda broker: broker.publish("events", b"x")), pending
+        ),
+        "consume empty topic": _kafka_log(
+            module, _one(lambda broker: broker.consume_one("", "example-group"))
+        ),
+        "consume empty group": _kafka_log(
+            module, _one(lambda broker: broker.consume_one("events", " "))
+        ),
+        "consume zero timeout": _kafka_log(
+            module, _one(lambda broker: broker.consume_one("events", "example-group", 0))
+        ),
+        "consumer construction fails": _kafka_log(
+            module, consume, fake(Consumer=OSError("no group coordinator"))
+        ),
+        "poll fails": _kafka_log(module, consume, fake(poll=OSError("poll failed"))),
+        "message error": _kafka_log(
+            module, consume, fake(_KafkaMessage("events", 0, 1, b"k", b"v", "transport failure"))
+        ),
+        "null payload": _kafka_log(
+            module, consume, fake(_KafkaMessage("events", 0, 1, b"k", None))
+        ),
+        "acknowledge without consumer": _kafka_log(
+            module, _one(lambda broker: broker.acknowledge(stale))
+        ),
+        "acknowledge a non-message": _kafka_log(
+            module,
+            _after_consuming(lambda broker: broker.acknowledge(("events", 0, 1))),
+            fake(message),
+        ),
+        "commit fails": _kafka_log(
+            module,
+            _after_consuming(lambda broker: broker.acknowledge(stale)),
+            fake(message, commit=OSError("commit failed")),
+        ),
+        "consumer close fails": _kafka_log(
+            module,
+            _after_consuming(lambda broker: broker.close()),
+            fake(message, close=OSError("close failed")),
+        ),
+        "flush and close fail": _kafka_log(
+            module,
+            _after_consuming(lambda broker: broker.close()),
+            fake(message, flush=OSError("flush failed"), close=OSError("close failed")),
+        ),
+    }
+
+
+KAFKA_SCENARIOS: dict[str, Callable[[Any], dict[str, list[str]]]] = {
+    "publish": kafka_publish,
+    "consume": kafka_consume,
+    "errors": kafka_errors,
+}
+
+
+def produced_messages(module: Any) -> list[dict[str, Any]]:
+    """The keyword arguments, but the delivery callback, of each produce call for PUBLISHED."""
+    kafka = _FakeKafka()
+    with _patched(module, kafka.importer(kafka)):
+        broker = module.KafkaEventBroker(KAFKA_BOOTSTRAP)
+    for args, kwargs in PUBLISHED:
+        broker.publish(*args, **kwargs)
+    produced = [call for call in kafka.calls if call[0] == "produce"]
+    assert all(not args and callable(kwargs["callback"]) for _, args, kwargs in produced)
+    return [{k: v for k, v in kwargs.items() if k != "callback"} for _, _, kwargs in produced]
+
+
+# PostgreSQL: a recording stand-in for the psycopg module and its connection.
+
+POSTGRES_DSN = "postgresql://example:example@localhost:5432/example"
+
+
+class _FakePostgres(_Log):
+    """``psycopg.connect`` and the connection and cursors it returns, in one log."""
+
+    def __init__(self, rows: list[tuple[Any, ...]] | None = None) -> None:
+        super().__init__()
+        self.rows: list[tuple[Any, ...]] = rows or []
+
+    def connect(self, *args: Any, **kwargs: Any) -> _FakePostgres:
+        self.record("connect", *args, **kwargs)
+        return self
+
+    def execute(self, *args: Any, **kwargs: Any) -> _FakePostgres:
+        self.record("execute", *args, **kwargs)
+        return self
+
+    def fetchone(self, *args: Any, **kwargs: Any) -> tuple[Any, ...] | None:
+        self.record("fetchone", *args, **kwargs)
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self, *args: Any, **kwargs: Any) -> list[tuple[Any, ...]]:
+        self.record("fetchall", *args, **kwargs)
+        return list(self.rows)
+
+    def commit(self, *args: Any, **kwargs: Any) -> None:
+        self.record("commit", *args, **kwargs)
+
+    def rollback(self, *args: Any, **kwargs: Any) -> None:
+        self.record("rollback", *args, **kwargs)
+
+    def close(self, *args: Any, **kwargs: Any) -> None:
+        self.record("close", *args, **kwargs)
+
+
+RUNS: list[dict[str, Any]] = [
+    {
+        "pipeline_name": "demo",
+        "run_id": "r1",
+        "status": "success",
+        "started_at": "2026-09-01T00:00:00+00:00",
+        "ended_at": "2026-09-01T00:00:01+00:00",
+        "duration_seconds": 1.0,
+        "rows_read": 10,
+        "rows_written": 9,
+        "rows_rejected": 1,
+        "files_processed": 1,
+        "extra": {"source": "test"},
+    },
+    {"pipeline_name": "demo", "run_id": "r2", "status": "running", "started_at": ""},
+    {
+        "pipeline_name": "broker_to_iceberg",
+        "run_id": "events:0:7",
+        "status": "failed",
+        "started_at": "2026-09-01T00:00:00Z",
+        "ended_at": None,
+        "duration_seconds": 0.30000000000000004,
+        "files_rejected": 2,
+        "warnings": ["late file", 'schema drift: "value"'],
+        "errors": ["parse error at line 3"],
+        "extra": {
+            "attempt": 2,
+            "nested": {"b": [1, 2.5, None], "a": True},
+            "ratio": 0.1,
+            "big": 100000000000000000000,
+        },
+    },
+    {
+        "pipeline_name": "donn\u00e9es",
+        "run_id": "r-\u00e9",
+        "status": "success",
+        "started_at": "2026-09-01T00:00:00+01:00",
+        "warnings": ["donn\u00e9es manquantes", "\u2603"],
+        "errors": ["\u043a\u043b\u044e\u0447"],
+        "extra": {"r\u00e9gion": "exemple", "emoji": "\U0001f600", "tab\tnew\nline": "</x>"},
+    },
+]
+"""``RunMetadata`` keyword arguments saved by the ``save`` scenario."""
+
+ROWS: list[tuple[Any, ...]] = [
+    (
+        "demo",
+        "r1",
+        "success",
+        "2026-09-01T00:00:00+00:00",
+        "2026-09-01T00:00:01+00:00",
+        1.0,
+        10,
+        9,
+        1,
+        1,
+        0,
+        [],
+        [],
+        {"source": "test"},
+    ),
+    (
+        "demo",
+        "r2",
+        "running",
+        datetime(2026, 9, 1, 12, 30, tzinfo=UTC),
+        None,
+        Decimal("0"),
+        0,
+        0,
+        0,
+        0,
+        0,
+        '["w"]',
+        "[]",
+        '{"k": 1}',
+    ),
+    (
+        "demo",
+        "r3",
+        "failed",
+        None,
+        datetime(2026, 9, 1, 0, 0, 1, 500000, tzinfo=timezone(timedelta(hours=1))),
+        2,
+        "3",
+        4,
+        5,
+        6,
+        7,
+        ["a", "b"],
+        ["e"],
+        '{"nested": {"x": [1, 2]}}',
+    ),
+    ("demo", "r4", "success", date(2026, 9, 1), "", "0.5", True, 0, 0, 0, 0, "[]", "[]", "{}"),
+]
+"""Database rows (as psycopg may return them) read back by the ``read`` scenario."""
+
+CLAIMS: list[tuple[str, str, list[tuple[Any, ...]]]] = [
+    ("broker_to_iceberg", "events:0:7", [(True,)]),
+    ("a:b", "c", [(True,)]),
+    ("a", "b:c", [(False,)]),
+    ("", "", []),
+    ("donn\u00e9es", "r-1", [(None,)]),
+]
+"""(pipeline name, run id, rows the lock query returns) for the ``claims`` scenario."""
+
+
+def _store(module: Any, postgres: _FakePostgres) -> Any:
+    return module.PostgresRunStore(postgres)
+
+
+def _postgres_log(
+    module: Any, rows: list[tuple[Any, ...]] | None, act: Callable[..., Any], *args: Any
+) -> list[str]:
+    """Run ``act(store, *args)`` on a store over a fresh connection returning ``rows``."""
+    postgres = _FakePostgres(rows)
+    store = _store(module, postgres)
+    postgres.step(lambda: act(store, *args))
+    return postgres.log
+
+
+def _claim(store: Any, pipeline_name: str, run_id: str) -> tuple[Any, Any]:
+    return store.acquire_claim(pipeline_name, run_id), store.release_claim(pipeline_name, run_id)
+
+
+def postgres_save(module: Any) -> dict[str, list[str]]:
+    """The upsert statement, its parameters and the JSON column payloads of each run."""
+    return {
+        f"{arguments['pipeline_name']}/{arguments['run_id']}": _postgres_log(
+            module, None, lambda store, run: store.save(run), module.RunMetadata(**arguments)
+        )
+        for arguments in RUNS
+    }
+
+
+def postgres_read(module: Any) -> dict[str, list[str]]:
+    """The select statements and the snapshots built from each row shape."""
+
+    def get(store: Any, pipeline_name: str, run_id: str) -> Any:
+        return store.get(pipeline_name, run_id)
+
+    def list_recent(store: Any, *limit: Any) -> Any:
+        return store.list_recent(*limit)
+
+    cases = {f"get {row[1]}": _postgres_log(module, [row], get, "demo", row[1]) for row in ROWS}
+    cases["get missing"] = _postgres_log(module, None, get, "a", "b")
+    for limit, rows in (((), list(ROWS)), ((5,), []), ((1,), ROWS[:1])):
+        cases[f"list_recent{limit}"] = _postgres_log(module, rows, list_recent, *limit)
+    for bad in (0, -1, True, "5", 2.0):
+        cases[f"list_recent({bad!r})"] = _postgres_log(module, None, list_recent, bad)
+    return cases
+
+
+def postgres_claims(module: Any) -> dict[str, list[str]]:
+    """The advisory-lock statements, their key and the transaction calls around them."""
+    return {
+        f"{name}/{run_id}": _postgres_log(module, rows, _claim, name, run_id)
+        for name, run_id, rows in CLAIMS
+    }
+
+
+def postgres_connect(module: Any) -> dict[str, list[str]]:
+    """How ``connect`` loads psycopg, passes the DSN on and classifies every failure."""
+
+    def connect(provided: object | None, dsn: str = POSTGRES_DSN, close: bool = False) -> Any:
+        log = provided if isinstance(provided, _FakePostgres) else _Log()
+
+        def run() -> Any:
+            store = module.PostgresRunStore.connect(dsn)
+            if close:
+                store.close()
+            return store
+
+        with _patched(module, log.importer(provided)):
+            log.step(run)
+        return log.log
+
+    def failing(error: Exception) -> _FakePostgres:
+        postgres = _FakePostgres()
+        postgres.failures["connect"] = error
+        return postgres
+
+    return {
+        "connect and close": connect(_FakePostgres(), close=True),
+        "missing psycopg": connect(None),
+        "psycopg without connect": connect(SimpleNamespace(connect=None)),
+        "connection refused": connect(
+            failing(OSError("connection refused")),
+            "postgresql://example:secret@localhost:5432/example",
+        ),
+        "invalid DSN": connect(failing(ValueError("invalid DSN")), "not-a-dsn"),
+        "wrong DSN type": connect(failing(TypeError("dsn must be a string"))),
+    }
+
+
+def postgres_failures(module: Any) -> dict[str, list[str]]:
+    """Query and transaction failures, with the statement or run id they name."""
+    metadata = module.RunMetadata(**RUNS[1])
+    cases: dict[str, Callable[[Any], Any]] = {
+        "save execute": lambda store: store.save(metadata),
+        "save commit": lambda store: store.save(metadata),
+        "get execute": lambda store: store.get("demo", "r2"),
+        "get fetchone": lambda store: store.get("demo", "r2"),
+        "list_recent fetchall": lambda store: store.list_recent(),
+        "acquire_claim fetchone": lambda store: store.acquire_claim("demo", "r2"),
+        "acquire_claim commit": lambda store: store.acquire_claim("demo", "r2"),
+        "release_claim rollback": lambda store: store.release_claim("demo", "r2"),
+        "release_claim execute": lambda store: store.release_claim("demo", "r2"),
+        "release_claim commit": lambda store: store.release_claim("demo", "r2"),
+    }
+    logs: dict[str, list[str]] = {}
+    for label, act in cases.items():
+        postgres = _FakePostgres([(True,)])
+        failing = label.split()[-1]
+        postgres.failures[failing] = OSError(f"{failing} failed")
+        postgres.step(partial(act, _store(module, postgres)))
+        logs[label] = postgres.log
+    return logs
+
+
+POSTGRES_SCENARIOS: dict[str, Callable[[Any], dict[str, list[str]]]] = {
+    "save": postgres_save,
+    "read": postgres_read,
+    "claims": postgres_claims,
+    "connect": postgres_connect,
+    "failures": postgres_failures,
+}
+
+
+def run_metadata_statements(module: Any) -> dict[str, str]:
+    """The statement each store method sends, by method."""
+    acts: dict[str, Callable[[Any], Any]] = {
+        "save": lambda store: store.save(module.RunMetadata(**RUNS[0])),
+        "get": lambda store: store.get("demo", "r1"),
+        "list_recent": lambda store: store.list_recent(),
+        "acquire_claim": lambda store: store.acquire_claim("demo", "r1"),
+        "release_claim": lambda store: store.release_claim("demo", "r1"),
+    }
+    statements: dict[str, str] = {}
+    for name, act in acts.items():
+        postgres = _FakePostgres()
+        act(_store(module, postgres))
+        [query] = [args[0] for call, args, _ in postgres.calls if call == "execute"]
+        statements[name] = query
+    return statements
+
+
+def json_columns(module: Any) -> list[tuple[Any, ...]]:
+    """The warnings, errors and extra parameters ``save`` sends for each run in RUNS."""
+    columns = []
+    for arguments in RUNS:
+        postgres = _FakePostgres()
+        _store(module, postgres).save(module.RunMetadata(**arguments))
+        [parameters] = [args[1] for call, args, _ in postgres.calls if call == "execute"]
+        columns.append(parameters[11:])
+    return columns
+
+
+def claim_keys(module: Any) -> list[list[Any]]:
+    """The parameters of the lock and unlock statements for each claim in CLAIMS."""
+    keys = []
+    for pipeline_name, run_id, rows in CLAIMS:
+        postgres = _FakePostgres(rows)
+        _claim(_store(module, postgres), pipeline_name, run_id)
+        keys.append([args[1] for call, args, _ in postgres.calls if call == "execute"])
+    return keys
+
+
+# The statements PostgresRunStore sends, byte for byte.
+SAVE_SQL = (
+    "\n"
+    "        INSERT INTO pipeline_runs (\n"
+    "            pipeline_name, run_id, status, started_at, ended_at, duration_seconds,\n"
+    "            rows_read, rows_written, rows_rejected, files_processed, files_rejected,\n"
+    "            warnings, errors, extra\n"
+    "        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb)\n"
+    "        ON CONFLICT (pipeline_name, run_id) DO UPDATE SET\n"
+    "            status=EXCLUDED.status,\n"
+    "            started_at=EXCLUDED.started_at,\n"
+    "            ended_at=EXCLUDED.ended_at,\n"
+    "            duration_seconds=EXCLUDED.duration_seconds,\n"
+    "            rows_read=EXCLUDED.rows_read,\n"
+    "            rows_written=EXCLUDED.rows_written,\n"
+    "            rows_rejected=EXCLUDED.rows_rejected,\n"
+    "            files_processed=EXCLUDED.files_processed,\n"
+    "            files_rejected=EXCLUDED.files_rejected,\n"
+    "            warnings=EXCLUDED.warnings,\n"
+    "            errors=EXCLUDED.errors,\n"
+    "            extra=EXCLUDED.extra,\n"
+    "            updated_at=now()\n"
+    "        "
+)
+GET_SQL = (
+    "SELECT pipeline_name, run_id, status, started_at, ended_at, duration_seconds, rows_read, "
+    "rows_written, rows_rejected, files_processed, files_rejected, warnings, errors, extra "
+    "FROM pipeline_runs WHERE pipeline_name=%s AND run_id=%s"
+)
+LIST_RECENT_SQL = (
+    "SELECT pipeline_name, run_id, status, started_at, ended_at, duration_seconds, rows_read, "
+    "rows_written, rows_rejected, files_processed, files_rejected, warnings, errors, extra "
+    "FROM pipeline_runs ORDER BY started_at DESC NULLS LAST, recorded_at DESC LIMIT %s"
+)
+ADVISORY_LOCK_SQL = "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))"
+ADVISORY_UNLOCK_SQL = "SELECT pg_advisory_unlock(hashtextextended(%s, 0))"
+
+# The warnings, errors and extra parameters of each run in RUNS: json.dumps with its defaults
+# (ASCII escapes, insertion order), cast to jsonb by SAVE_SQL.
+JSON_COLUMNS: list[tuple[str, str, str]] = [
+    ("[]", "[]", '{"source": "test"}'),
+    ("[]", "[]", "{}"),
+    (
+        '["late file", "schema drift: \\"value\\""]',
+        '["parse error at line 3"]',
+        (
+            '{"attempt": 2, "nested": {"b": [1, 2.5, null], "a": true}, '
+            '"ratio": 0.1, "big": 100000000000000000000}'
+        ),
+    ),
+    (
+        '["donn\\u00e9es manquantes", "\\u2603"]',
+        '["\\u043a\\u043b\\u044e\\u0447"]',
+        ('{"r\\u00e9gion": "exemple", "emoji": "\\ud83d\\ude00", "tab\\tnew\\nline": "</x>"}'),
+    ),
+]
+
+# The advisory-lock key of each claim in CLAIMS, the one parameter of both ADVISORY_LOCK_SQL and
+# ADVISORY_UNLOCK_SQL: f"{len(pipeline_name)}:{pipeline_name}{len(run_id)}:{run_id}".
+CLAIM_KEYS: list[str] = [
+    "17:broker_to_iceberg10:events:0:7",
+    "3:a:b1:c",
+    "1:a3:b:c",
+    "0:0:",
+    "7:donn\xe9es3:r-1",
+]
+
+# The keyword arguments of each produce() call for PUBLISHED, but the delivery callback: no
+# headers, partition or timestamp, and the topic, key and value exactly as given.
+PRODUCED: list[dict[str, Any]] = [
+    {"topic": "events", "value": b"payload", "key": None},
+    {"topic": "events", "value": b"payload", "key": b"key"},
+    {"topic": "events", "value": b"payload", "key": b"positional-key"},
+    {"topic": " padded ", "value": b"", "key": None},
+    {"topic": "sensor-events", "value": b'{"event_id":"e-1","value":1.5}', "key": b"e-1"},
+    {"topic": "events", "value": b"\x00\x7f\x80\xff", "key": b""},
+]
+
+# The log of each case, by scenario.
+KAFKA_FROZEN: dict[str, dict[str, list[str]]] = {
+    "publish": {
+        "publish": [
+            "import_module('confluent_kafka')",
+            "Producer({'bootstrap.servers': 'localhost:9092'})",
+            "returned <KafkaEventBroker>",
+            "produce(topic='events', value=b'payload', key=None, callback=<callable>)",
+            "flush(10.0)",
+            "returned None",
+            "produce(topic='events', value=b'payload', key=b'key', callback=<callable>)",
+            "flush(10.0)",
+            "returned None",
+            (
+                "produce(topic='events', value=b'payload', key=b'positional-key', "
+                "callback=<callable>)"
+            ),
+            "flush(10.0)",
+            "returned None",
+            "produce(topic=' padded ', value=b'', key=None, callback=<callable>)",
+            "flush(10.0)",
+            "returned None",
+            (
+                "produce(topic='sensor-events', "
+                'value=b\'{"event_id":"e-1","value":1.5}\', key=b\'e-1\', '
+                "callback=<callable>)"
+            ),
+            "flush(10.0)",
+            "returned None",
+            "produce(topic='events', value=b'\\x00\\x7f\\x80\\xff', key=b'', callback=<callable>)",
+            "flush(10.0)",
+            "returned None",
+            "flush(10.0)",
+            "returned None",
+        ]
+    },
+    "consume": {
+        "consume": [
+            "import_module('confluent_kafka')",
+            "Producer({'bootstrap.servers': 'localhost:9092'})",
+            "returned <KafkaEventBroker>",
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            "returned BrokerMessage(topic='events', partition=3, offset=41, key=b'k', value=b'v')",
+            "TopicPartition('events', 3, 42)",
+            "commit(offsets=[TopicPartition('events', 3, 42)], asynchronous=False)",
+            "returned None",
+            "close()",
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(2.5)",
+            "returned None",
+            "close()",
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'another-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['other-events'])",
+            "poll(0.5)",
+            (
+                "returned BrokerMessage(topic='other-events', partition=0, offset=0, "
+                "key=None, value=b'from-bytearray')"
+            ),
+            "TopicPartition('other-events', 0, 1)",
+            "commit(offsets=[TopicPartition('other-events', 0, 1)], asynchronous=False)",
+            "returned None",
+            "flush(10.0)",
+            "close()",
+            "returned None",
+            "raised RuntimeError: cannot acknowledge without an active Kafka consumer",
+        ]
+    },
+    "errors": {
+        "empty bootstrap servers": ["raised ValueError: bootstrap_servers must not be empty"],
+        "missing confluent_kafka": [
+            "import_module('confluent_kafka')",
+            (
+                "raised DependencyError: confluent-kafka is required for Kafka broker "
+                "support (from ModuleNotFoundError)"
+            ),
+        ],
+        "incomplete confluent_kafka": [
+            "import_module('confluent_kafka')",
+            (
+                "raised DependencyError: confluent-kafka does not expose Producer, "
+                "Consumer, and TopicPartition"
+            ),
+        ],
+        "producer construction fails": [
+            "import_module('confluent_kafka')",
+            "Producer({'bootstrap.servers': 'localhost:9092'})",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "no brokers (from OSError)"
+            ),
+        ],
+        "empty topic": ["raised ValueError: topic must not be empty"],
+        "text value": ["raised TypeError: value must be bytes"],
+        "text key": ["raised TypeError: key must be bytes or None"],
+        "produce fails": [
+            "produce(topic='events', value=b'payload', key=None, callback=<callable>)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "broker unavailable (from OSError)"
+            ),
+        ],
+        "delivery fails": [
+            "produce(topic='events', value=b'x', key=None, callback=<callable>)",
+            "flush(10.0)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "delivery failed (from RuntimeError)"
+            ),
+        ],
+        "delivery times out": [
+            "produce(topic='events', value=b'x', key=None, callback=<callable>)",
+            "flush(10.0)",
+            "raised OperationTimeoutError: Operation 'Kafka publish' timed out after 10.0 seconds",
+        ],
+        "consume empty topic": ["raised ValueError: topic must not be empty"],
+        "consume empty group": ["raised ValueError: group_id must not be empty"],
+        "consume zero timeout": ["raised ValueError: timeout_seconds must be positive"],
+        "consumer construction fails": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "no group coordinator (from OSError)"
+            ),
+        ],
+        "poll fails": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "poll failed (from OSError)"
+            ),
+        ],
+        "message error": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "transport failure (from RuntimeError)"
+            ),
+        ],
+        "null payload": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "Kafka message payload is unexpectedly null (from RuntimeError)"
+            ),
+        ],
+        "acknowledge without consumer": [
+            "raised RuntimeError: cannot acknowledge without an active Kafka consumer"
+        ],
+        "acknowledge a non-message": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            "returned BrokerMessage(topic='events', partition=0, offset=1, key=b'k', value=b'v')",
+            "raised TypeError: message must be a BrokerMessage",
+        ],
+        "commit fails": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            "returned BrokerMessage(topic='events', partition=0, offset=1, key=b'k', value=b'v')",
+            "TopicPartition('events', 0, 2)",
+            "commit(offsets=[TopicPartition('events', 0, 2)], asynchronous=False)",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "commit failed (from OSError)"
+            ),
+        ],
+        "consumer close fails": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            "returned BrokerMessage(topic='events', partition=0, offset=1, key=b'k', value=b'v')",
+            "flush(10.0)",
+            "close()",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "close failed (from OSError)"
+            ),
+        ],
+        "flush and close fail": [
+            (
+                "Consumer({'bootstrap.servers': 'localhost:9092', 'group.id': "
+                "'example-group', 'auto.offset.reset': 'earliest', "
+                "'enable.auto.commit': False})"
+            ),
+            "subscribe(['events'])",
+            "poll(10.0)",
+            "returned BrokerMessage(topic='events', partition=0, offset=1, key=b'k', value=b'v')",
+            "flush(10.0)",
+            "close()",
+            (
+                "raised ServiceConnectionError: Failed to connect to service 'Kafka': "
+                "flush failed (from OSError)"
+            ),
+        ],
+    },
+}
+
+RUN_METADATA_FROZEN: dict[str, dict[str, list[str]]] = {
+    "save": {
+        "demo/r1": [
+            (
+                f"execute({SAVE_SQL!r}, ('demo', 'r1', 'success', "
+                "'2026-09-01T00:00:00+00:00', '2026-09-01T00:00:01+00:00', 1.0, 10, 9, "
+                "1, 1, 0, '[]', '[]', '{\"source\": \"test\"}'))"
+            ),
+            "commit()",
+            "returned None",
+        ],
+        "demo/r2": [
+            (
+                f"execute({SAVE_SQL!r}, ('demo', 'r2', 'running', None, None, 0.0, 0, "
+                "0, 0, 0, 0, '[]', '[]', '{}'))"
+            ),
+            "commit()",
+            "returned None",
+        ],
+        "broker_to_iceberg/events:0:7": [
+            (
+                f"execute({SAVE_SQL!r}, ('broker_to_iceberg', 'events:0:7', 'failed', "
+                "'2026-09-01T00:00:00Z', None, 0.30000000000000004, 0, 0, 0, 0, 2, "
+                '\'["late file", "schema drift: \\\\"value\\\\""]\', \'["parse '
+                'error at line 3"]\', \'{"attempt": 2, "nested": {"b": [1, 2.5, '
+                'null], "a": true}, "ratio": 0.1, "big": '
+                "100000000000000000000}'))"
+            ),
+            "commit()",
+            "returned None",
+        ],
+        "donn\xe9es/r-\xe9": [
+            (
+                f"execute({SAVE_SQL!r}, ('donn\xe9es', 'r-\xe9', 'success', "
+                "'2026-09-01T00:00:00+01:00', None, 0.0, 0, 0, 0, 0, 0, "
+                '\'["donn\\\\u00e9es manquantes", "\\\\u2603"]\', '
+                '\'["\\\\u043a\\\\u043b\\\\u044e\\\\u0447"]\', \'{"r\\\\u00e9gion": '
+                '"exemple", "emoji": "\\\\ud83d\\\\ude00", '
+                '"tab\\\\tnew\\\\nline": "</x>"}\'))'
+            ),
+            "commit()",
+            "returned None",
+        ],
+    },
+    "read": {
+        "get r1": [
+            f"execute({GET_SQL!r}, ('demo', 'r1'))",
+            "fetchone()",
+            (
+                "returned RunMetadata(pipeline_name='demo', run_id='r1', "
+                "status='success', started_at='2026-09-01T00:00:00+00:00', "
+                "ended_at='2026-09-01T00:00:01+00:00', duration_seconds=1.0, "
+                "rows_read=10, rows_written=9, rows_rejected=1, files_processed=1, "
+                "files_rejected=0, warnings=[], errors=[], extra={'source': 'test'})"
+            ),
+        ],
+        "get r2": [
+            f"execute({GET_SQL!r}, ('demo', 'r2'))",
+            "fetchone()",
+            (
+                "returned RunMetadata(pipeline_name='demo', run_id='r2', "
+                "status='running', started_at='2026-09-01T12:30:00+00:00', "
+                "ended_at=None, duration_seconds=0.0, rows_read=0, rows_written=0, "
+                "rows_rejected=0, files_processed=0, files_rejected=0, warnings=['w'], "
+                "errors=[], extra={'k': 1})"
+            ),
+        ],
+        "get r3": [
+            f"execute({GET_SQL!r}, ('demo', 'r3'))",
+            "fetchone()",
+            (
+                "returned RunMetadata(pipeline_name='demo', run_id='r3', "
+                "status='failed', started_at='', "
+                "ended_at='2026-09-01T00:00:01.500000+01:00', duration_seconds=2.0, "
+                "rows_read=3, rows_written=4, rows_rejected=5, files_processed=6, "
+                "files_rejected=7, warnings=['a', 'b'], errors=['e'], extra={'nested': "
+                "{'x': [1, 2]}})"
+            ),
+        ],
+        "get r4": [
+            f"execute({GET_SQL!r}, ('demo', 'r4'))",
+            "fetchone()",
+            (
+                "returned RunMetadata(pipeline_name='demo', run_id='r4', "
+                "status='success', started_at='2026-09-01', ended_at=None, "
+                "duration_seconds=0.5, rows_read=1, rows_written=0, rows_rejected=0, "
+                "files_processed=0, files_rejected=0, warnings=[], errors=[], extra={})"
+            ),
+        ],
+        "get missing": [f"execute({GET_SQL!r}, ('a', 'b'))", "fetchone()", "returned None"],
+        "list_recent()": [
+            f"execute({LIST_RECENT_SQL!r}, (20,))",
+            "fetchall()",
+            (
+                "returned [RunMetadata(pipeline_name='demo', run_id='r1', "
+                "status='success', started_at='2026-09-01T00:00:00+00:00', "
+                "ended_at='2026-09-01T00:00:01+00:00', duration_seconds=1.0, "
+                "rows_read=10, rows_written=9, rows_rejected=1, files_processed=1, "
+                "files_rejected=0, warnings=[], errors=[], extra={'source': 'test'}), "
+                "RunMetadata(pipeline_name='demo', run_id='r2', status='running', "
+                "started_at='2026-09-01T12:30:00+00:00', ended_at=None, "
+                "duration_seconds=0.0, rows_read=0, rows_written=0, rows_rejected=0, "
+                "files_processed=0, files_rejected=0, warnings=['w'], errors=[], "
+                "extra={'k': 1}), RunMetadata(pipeline_name='demo', run_id='r3', "
+                "status='failed', started_at='', "
+                "ended_at='2026-09-01T00:00:01.500000+01:00', duration_seconds=2.0, "
+                "rows_read=3, rows_written=4, rows_rejected=5, files_processed=6, "
+                "files_rejected=7, warnings=['a', 'b'], errors=['e'], extra={'nested': "
+                "{'x': [1, 2]}}), RunMetadata(pipeline_name='demo', run_id='r4', "
+                "status='success', started_at='2026-09-01', ended_at=None, "
+                "duration_seconds=0.5, rows_read=1, rows_written=0, rows_rejected=0, "
+                "files_processed=0, files_rejected=0, warnings=[], errors=[], "
+                "extra={})]"
+            ),
+        ],
+        "list_recent(5,)": [f"execute({LIST_RECENT_SQL!r}, (5,))", "fetchall()", "returned []"],
+        "list_recent(1,)": [
+            f"execute({LIST_RECENT_SQL!r}, (1,))",
+            "fetchall()",
+            (
+                "returned [RunMetadata(pipeline_name='demo', run_id='r1', "
+                "status='success', started_at='2026-09-01T00:00:00+00:00', "
+                "ended_at='2026-09-01T00:00:01+00:00', duration_seconds=1.0, "
+                "rows_read=10, rows_written=9, rows_rejected=1, files_processed=1, "
+                "files_rejected=0, warnings=[], errors=[], extra={'source': 'test'})]"
+            ),
+        ],
+        "list_recent(0)": ["raised ValueError: limit must be positive"],
+        "list_recent(-1)": ["raised ValueError: limit must be positive"],
+        "list_recent(True)": ["raised TypeError: limit must be an integer"],
+        "list_recent('5')": ["raised TypeError: limit must be an integer"],
+        "list_recent(2.0)": ["raised TypeError: limit must be an integer"],
+    },
+    "claims": {
+        "broker_to_iceberg/events:0:7": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('17:broker_to_iceberg10:events:0:7',))",
+            "fetchone()",
+            "commit()",
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('17:broker_to_iceberg10:events:0:7',))",
+            "commit()",
+            "returned (True, None)",
+        ],
+        "a:b/c": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('3:a:b1:c',))",
+            "fetchone()",
+            "commit()",
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('3:a:b1:c',))",
+            "commit()",
+            "returned (True, None)",
+        ],
+        "a/b:c": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('1:a3:b:c',))",
+            "fetchone()",
+            "commit()",
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('1:a3:b:c',))",
+            "commit()",
+            "returned (False, None)",
+        ],
+        "/": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('0:0:',))",
+            "fetchone()",
+            "commit()",
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('0:0:',))",
+            "commit()",
+            "returned (False, None)",
+        ],
+        "donn\xe9es/r-1": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('7:donn\xe9es3:r-1',))",
+            "fetchone()",
+            "commit()",
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('7:donn\xe9es3:r-1',))",
+            "commit()",
+            "returned (False, None)",
+        ],
+    },
+    "connect": {
+        "connect and close": [
+            "import_module('psycopg')",
+            "connect('postgresql://example:example@localhost:5432/example')",
+            "close()",
+            "returned <PostgresRunStore>",
+        ],
+        "missing psycopg": [
+            "import_module('psycopg')",
+            (
+                "raised DependencyError: psycopg is required for PostgreSQL metadata "
+                "storage (from ModuleNotFoundError)"
+            ),
+        ],
+        "psycopg without connect": [
+            "import_module('psycopg')",
+            "raised DependencyError: psycopg installation does not expose connect()",
+        ],
+        "connection refused": [
+            "import_module('psycopg')",
+            "connect('postgresql://example:secret@localhost:5432/example')",
+            (
+                "raised DatabaseConnectionError: PostgreSQL connection failed: "
+                "connection refused (from OSError)"
+            ),
+        ],
+        "invalid DSN": [
+            "import_module('psycopg')",
+            "connect('not-a-dsn')",
+            "raised ValueError: invalid DSN",
+        ],
+        "wrong DSN type": [
+            "import_module('psycopg')",
+            "connect('postgresql://example:example@localhost:5432/example')",
+            "raised TypeError: dsn must be a string",
+        ],
+    },
+    "failures": {
+        "save execute": [
+            (
+                f"execute({SAVE_SQL!r}, ('demo', 'r2', 'running', None, None, 0.0, 0, "
+                "0, 0, 0, 0, '[]', '[]', '{}'))"
+            ),
+            (
+                f"raised QueryExecutionError: Query failed: {SAVE_SQL} (execute failed) "
+                "(from OSError)"
+            ),
+        ],
+        "save commit": [
+            (
+                f"execute({SAVE_SQL!r}, ('demo', 'r2', 'running', None, None, 0.0, 0, "
+                "0, 0, 0, 0, '[]', '[]', '{}'))"
+            ),
+            "commit()",
+            "raised TransactionError: Database commit failed: commit failed (from OSError)",
+        ],
+        "get execute": [
+            f"execute({GET_SQL!r}, ('demo', 'r2'))",
+            f"raised QueryExecutionError: Query failed: {GET_SQL} (execute failed) (from OSError)",
+        ],
+        "get fetchone": [
+            f"execute({GET_SQL!r}, ('demo', 'r2'))",
+            "fetchone()",
+            (
+                f"raised QueryExecutionError: Query failed: {GET_SQL} (fetchone failed) "
+                "(from OSError)"
+            ),
+        ],
+        "list_recent fetchall": [
+            f"execute({LIST_RECENT_SQL!r}, (20,))",
+            "fetchall()",
+            (
+                f"raised QueryExecutionError: Query failed: {LIST_RECENT_SQL} (fetchall "
+                "failed) (from OSError)"
+            ),
+        ],
+        "acquire_claim fetchone": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('4:demo2:r2',))",
+            "fetchone()",
+            (
+                f"raised QueryExecutionError: Query failed: {ADVISORY_LOCK_SQL} "
+                "(fetchone failed) (from OSError)"
+            ),
+        ],
+        "acquire_claim commit": [
+            f"execute({ADVISORY_LOCK_SQL!r}, ('4:demo2:r2',))",
+            "fetchone()",
+            "commit()",
+            "raised TransactionError: Database commit failed: commit failed (from OSError)",
+        ],
+        "release_claim rollback": [
+            "rollback()",
+            "raised TransactionError: Database rollback failed: rollback failed (from OSError)",
+        ],
+        "release_claim execute": [
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('4:demo2:r2',))",
+            (
+                f"raised QueryExecutionError: Query failed: {ADVISORY_UNLOCK_SQL} "
+                "(execute failed) (from OSError)"
+            ),
+        ],
+        "release_claim commit": [
+            "rollback()",
+            f"execute({ADVISORY_UNLOCK_SQL!r}, ('4:demo2:r2',))",
+            "commit()",
+            "raised TransactionError: Database commit failed: commit failed (from OSError)",
+        ],
+    },
+}
+
+KAFKA_CASES = [(scenario, case) for scenario, cases in KAFKA_FROZEN.items() for case in cases]
+RUN_METADATA_CASES = [
+    (scenario, case) for scenario, cases in RUN_METADATA_FROZEN.items() for case in cases
+]
+
+
+@pytest.mark.parametrize(("scenario", "case"), KAFKA_CASES)
+def test_kafka_calls_and_outcomes_are_frozen(scenario: str, case: str) -> None:
+    assert KAFKA_SCENARIOS[scenario](streaming_kafka)[case] == KAFKA_FROZEN[scenario][case]
+
+
+@pytest.mark.parametrize(("scenario", "case"), RUN_METADATA_CASES)
+def test_run_metadata_calls_and_outcomes_are_frozen(scenario: str, case: str) -> None:
+    observed = POSTGRES_SCENARIOS[scenario](run_metadata)[case]
+    assert observed == RUN_METADATA_FROZEN[scenario][case]
+
+
+def test_every_kafka_and_run_metadata_case_is_frozen() -> None:
+    assert {name: set(run(streaming_kafka)) for name, run in KAFKA_SCENARIOS.items()} == {
+        name: set(cases) for name, cases in KAFKA_FROZEN.items()
+    }
+    assert {name: set(run(run_metadata)) for name, run in POSTGRES_SCENARIOS.items()} == {
+        name: set(cases) for name, cases in RUN_METADATA_FROZEN.items()
+    }
+
+
+def test_kafka_produced_messages_are_frozen() -> None:
+    assert produced_messages(streaming_kafka) == PRODUCED
+
+
+def test_run_metadata_statements_are_frozen() -> None:
+    assert run_metadata_statements(run_metadata) == {
+        "save": SAVE_SQL,
+        "get": GET_SQL,
+        "list_recent": LIST_RECENT_SQL,
+        "acquire_claim": ADVISORY_LOCK_SQL,
+        "release_claim": ADVISORY_UNLOCK_SQL,
+    }
+
+
+def test_run_metadata_json_columns_are_frozen() -> None:
+    assert json_columns(run_metadata) == JSON_COLUMNS
+
+
+def test_advisory_lock_keys_are_frozen() -> None:
+    assert claim_keys(run_metadata) == [[(key,), (key,)] for key in CLAIM_KEYS]
 
 
 def test_the_values_were_frozen_from_the_provenance_commit() -> None:
