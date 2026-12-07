@@ -3,6 +3,31 @@
 All notable changes to this package are recorded here. Versions follow semantic versioning; before
 1.0, a breaking change needs a new minor version.
 
+## [Unreleased]
+
+The provider registry and the documented provider profiles, extracted from `data-platform-lab`
+at the same source commit (see [PROVENANCE.md](PROVENANCE.md)). They use
+`data_platform_core.config.extensions`, new in core 0.2.0, which this package already requires.
+
+### Added
+
+- Provider registry (`data_platform_connectors.providers.registry`): `install_providers`, with
+  which a deployment registers its own providers; the `REGISTRATIONS` extension point, whose
+  loaders run before every lookup; `PROVIDERS`, a live read-only view of the registry;
+  `registry()`, a read-only snapshot; and the lab's `provider`, `providers_for` and `assess`,
+  unchanged. A conflicting or mis-keyed registration raises `RegistryError` and registers
+  nothing; an equal one is a no-op.
+- Documented provider profiles (`data_platform_connectors.providers.documented`): `PROFILES`,
+  the public vendor facts of Cloudflare R2, Neon, TiDB Cloud Starter, MongoDB Atlas M0,
+  MotherDuck Lite, the BigQuery Sandbox and Firestore's free quota (services, plans, documented
+  capabilities, free-tier quotas and their sources), with every deployment field empty and the
+  status `inactive`; and `drift`, which lists where a deployment's provider departs from its
+  profile.
+- Byte-equality tests frozen from the lab: the provider report, capability listings, lookups and
+  quota assessments and errors for the same registered providers, and the public facts and
+  assessments of the lab's own registry, reproduced by the documented profiles.
+- The dependency boundary test covers `providers`: the standard library and core only.
+
 ## [0.1.0] - 2026-12-07
 
 First version, extracted from `data-platform-lab` at commit

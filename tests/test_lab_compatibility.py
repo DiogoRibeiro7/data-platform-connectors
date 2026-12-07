@@ -6,10 +6,13 @@ options built from those settings, and the synthetic vectors and distances its p
 must not change when the lab starts importing these modules from here: data and reports already
 written depend on them. Nor may the statements, parameters and JSON column payloads the
 run-metadata store sends to PostgreSQL, its advisory-lock key, or the calls the Kafka broker
-makes on its client: recorded runs, running claims and published messages depend on them. Every
-expected value below was computed by running the lab's own code at ``SOURCE_COMMIT`` (a ``git
-archive`` export of ``python/src`` with DataExcept 1.2.0) on Python 3.11, 3.12, 3.13 and 3.14,
-which agreed, and frozen here. All inputs are neutral examples.
+makes on its client: recorded runs, running claims and published messages depend on them. Nor
+may the provider report, capability listings, lookups and quota assessments the lab prints from
+its provider registry once it registers its providers here, nor the public vendor facts of its
+registry, which the documented profiles reproduce. Every expected value below was computed by
+running the lab's own code at ``SOURCE_COMMIT`` (a ``git archive`` export of ``python/src`` with
+DataExcept 1.2.0) on Python 3.11, 3.12, 3.13 and 3.14, which agreed, and frozen here. All inputs
+are neutral examples.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import json
 import pathlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import partial
@@ -29,7 +33,9 @@ from typing import Any, cast
 from urllib.parse import quote_plus
 
 import pytest
+from data_platform_core.config import providers as core_providers
 from data_platform_core.config.errors import ConfigurationError
+from data_platform_core.config.extensions import ExtensionPoint
 
 from data_platform_connectors import vector
 from data_platform_connectors.analytical.motherduck import settings as motherduck
@@ -47,6 +53,8 @@ from data_platform_connectors.object_storage.roles import (
 )
 from data_platform_connectors.object_storage.s3 import S3BlobStore
 from data_platform_connectors.object_storage.selection import S3Storage
+from data_platform_connectors.providers import documented
+from data_platform_connectors.providers import registry as provider_registry
 from data_platform_connectors.relational.postgresql import neon, run_metadata
 from data_platform_connectors.relational.tidb import settings as tidb
 from data_platform_connectors.streaming import kafka as streaming_kafka
@@ -3773,6 +3781,1464 @@ def test_run_metadata_json_columns_are_frozen() -> None:
 
 def test_advisory_lock_keys_are_frozen() -> None:
     assert claim_keys(run_metadata) == [[(key,), (key,)] for key in CLAIM_KEYS]
+
+
+# Provider registry.
+#
+# The scenarios below read a provider registry the way the lab does: the provider report that
+# ``config providers`` prints, each ``config providers --capability`` listing, lookups by ID, and
+# every assessment or error of ``config quota``. The same code was run against the lab's
+# config/providers.py at SOURCE_COMMIT in two ways, and its output is frozen below:
+#
+# * ``registry_reports`` with the lab's PROVIDERS replaced by ``example_providers``, obviously
+#   fictional providers of every shape, gave EXAMPLE_REGISTRY_REPORTS. The same providers,
+#   registered here through install_providers, must give the same bytes.
+# * ``documented_reports`` over the lab's own registry gave LAB_REGISTRY_DOCUMENTED: the public
+#   vendor facts of its providers with quotas, and every assessment (as a SHA-256 when it
+#   succeeds). The documented profiles, registered here, must give the same bytes. The rest of the
+#   lab's provider report describes its deployment, so it is not frozen in this repository.
+
+
+def example_providers(model: Any) -> dict[str, Any]:
+    """Obviously fictional providers, in registration order, one of each shape a report shows.
+
+    ``model`` defines ``Provider``, ``Quota`` and the enums: the lab's ``config/providers.py`` at
+    ``SOURCE_COMMIT``, or ``data_platform_core.config.providers`` here.
+    """
+    pricing = "https://example.invalid/pricing"
+    limits = "https://example.invalid/limits"
+    capability, evidence, status = model.Capability, model.Evidence, model.ProviderStatus
+    quota = model.Quota
+    entries = (
+        model.Provider(
+            provider_id="example-object-store",
+            supplier="Example Cloud",
+            service="Example object storage (S3-compatible API)",
+            plan="Example free tier",
+            env_file=".env.example",
+            capabilities={capability.OBJECT_STORAGE: evidence.VERIFIED},
+            quotas=(
+                quota(
+                    "storage",
+                    10 * model.GB,
+                    "bytes",
+                    "month-average",
+                    "account",
+                    pricing,
+                    "Example storage note.",
+                ),
+                quota("class-a-operations", 1_000_000, "operations", "month", "account", pricing),
+                quota("egress", 0.5 * model.GB, "bytes", "rolling-7-days", "account", limits, ""),
+            ),
+            spending_guard="Example guard: usage beyond the free tier is refused.",
+            docs="docs/example-object-store.md",
+            category="object-storage",
+            engine="example-s3",
+            auth="Example access keys, one pair per role",
+            credential_references=("EXAMPLE_ACCESS_KEY_ID", "EXAMPLE_SECRET_ACCESS_KEY"),
+        ),
+        model.Provider(
+            provider_id="example-sql",
+            supplier="Example Databases",
+            service="Example serverless SQL (database example_db)",
+            plan="Example plan with a $0 limit",
+            env_file=".env.example-sql",
+            capabilities={
+                capability.RELATIONAL_SQL: evidence.VERIFIED,
+                capability.TRANSACTIONS: evidence.VERIFIED,
+                capability.JSON_DOCUMENTS: evidence.DOCUMENTED,
+                capability.FULL_TEXT_SEARCH: evidence.DOCUMENTED,
+                capability.VECTOR_INDEX: evidence.DOCUMENTED,
+                capability.VECTOR_STORAGE: evidence.UNKNOWN,
+                capability.DOCUMENT_STORE: evidence.UNSUPPORTED,
+            },
+            quotas=(
+                quota(
+                    "storage",
+                    5 * model.GIB,
+                    "bytes",
+                    "instant",
+                    "project",
+                    limits,
+                    "Writes fail when it is exceeded.",
+                ),
+                quota("compute", 100, "cu-hours", "month", "project", pricing),
+                quota("connections", 400, "connections", "instant", "instance", limits),
+            ),
+            spending_guard="Example guard: the monthly limit stays at $0.",
+            docs="docs/example-sql.md",
+            category="relational",
+            engine="example-sql",
+            status=status.UNVERIFIED,
+            auth="Example reader and writer users",
+            credential_references=("EXAMPLE_READER_USER", "EXAMPLE_READER_PASSWORD"),
+        ),
+        model.Provider(
+            provider_id="example-local",
+            supplier="Example Software",
+            service="Example local document store",
+            plan="Self-hosted",
+            env_file=None,
+            capabilities={capability.DOCUMENT_STORE: evidence.DOCUMENTED},
+            quotas=(),
+            spending_guard="Runs locally.",
+            docs="docs/example-local.md",
+            category="document",
+            engine="example-documents",
+            status=status.LOCAL,
+            auth="Example loopback connection",
+        ),
+        model.Provider(
+            provider_id="example-inactive-broker",
+            supplier="Example Cloud",
+            service="Example broker (not provisioned)",
+            plan="Not provisioned",
+            env_file=".env.example",
+            capabilities={
+                capability.EVENT_BROKER: evidence.DOCUMENTED,
+                capability.OBJECT_STORAGE: evidence.DOCUMENTED,
+            },
+            quotas=(quota("messages", 10_000_000, "messages", "month", "project", pricing),),
+            spending_guard="Inactive.",
+            docs="docs/example-broker.md",
+            category="event-broker",
+            engine="example-broker",
+            status=status.INACTIVE,
+        ),
+        model.Provider(
+            provider_id="another-example-documents",
+            supplier="Another Example",
+            service="Another example document database",
+            plan="Free",
+            env_file=".env.another-example",
+            capabilities={
+                capability.DOCUMENT_STORE: evidence.VERIFIED,
+                capability.JSON_DOCUMENTS: evidence.VERIFIED,
+                capability.CHANGE_STREAMS: evidence.DOCUMENTED,
+                capability.FULL_TEXT_SEARCH: evidence.DOCUMENTED,
+                capability.TRANSACTIONS: evidence.DOCUMENTED,
+                capability.RELATIONAL_SQL: evidence.UNSUPPORTED,
+            },
+            quotas=(
+                quota(
+                    "storage",
+                    1 * model.GIB,
+                    "bytes",
+                    "instant",
+                    "database",
+                    pricing,
+                    "Documents plus index entries.",
+                ),
+                quota("document-reads", 50_000, "operations", "day-pacific", "project", pricing),
+            ),
+            spending_guard="Example guard: no billing account.",
+            docs="docs/another-example.md",
+            category="document",
+            engine="example-documents",
+            status=status.OPERATIONAL,
+            auth="Example database user",
+            credential_references=("ANOTHER_EXAMPLE_USERNAME",),
+        ),
+    )
+    return {item.provider_id: item for item in entries}
+
+
+def provider_outcome(function: Callable[..., Any], *args: Any) -> list[Any]:
+    """``["ok", result]``, or ``["error", type name, message]`` as the lab's commands print it."""
+    try:
+        return ["ok", function(*args)]
+    except Exception as error:
+        return ["error", type(error).__name__, str(error)]
+
+
+def quota_measurements(model: Any, lookup: Any) -> dict[str, list[Any]]:
+    """Named sets of measurements of the registered quotas, valid and invalid."""
+    ratios = (0, 0.5, 0.6999, 0.7, 0.8499, 0.85, 0.9499, 0.95, 1.2, None)
+    bases = tuple(model.Basis)
+    pairs = [(item, quota) for item in lookup.PROVIDERS.values() for quota in item.quotas]
+    sweep: list[Any] = []
+    for index, (item, quota) in enumerate(pairs):
+        ratio = ratios[index % len(ratios)]
+        sweep.append(
+            model.Measurement(
+                item.provider_id,
+                quota.metric,
+                None if ratio is None else quota.limit * ratio,
+                quota.unit,
+                f"example-method-{index}",
+                "2026-12-06T00:00:00Z" if index % 2 else None,
+                bases[index % len(bases)],
+            )
+        )
+    first, quota = pairs[0]
+
+    def one(**changes: Any) -> Any:
+        fields = {
+            "provider_id": first.provider_id,
+            "metric": quota.metric,
+            "value": quota.limit / 2,
+            "unit": quota.unit,
+            "method": "example",
+        }
+        return model.Measurement(**{**fields, **changes})
+
+    return {
+        "none": [],
+        "sweep": sweep,
+        "unknown-provider": [one(provider_id="nowhere")],
+        "unknown-provider-and-metric": [one(provider_id="nowhere", metric="nothing")],
+        "unknown-metric": [one(metric="nothing")],
+        "wrong-unit": [one(unit="gigabytes")],
+        "wrong-unit-and-negative": [one(unit="gigabytes", value=-1.0)],
+        "negative": [one(value=-1.0)],
+        "duplicate": [one(), one(value=1.0)],
+        "duplicate-not-measured": [one(value=None), one(value=None)],
+        "valid-then-invalid": [*sweep[:2], one(metric="nothing")],
+    }
+
+
+def assessment_reports(model: Any, lookup: Any) -> dict[str, list[Any]]:
+    """What ``config quota`` prints for each set of measurements, or the error it reports."""
+    return {
+        name: provider_outcome(
+            lambda items: [item.describe() for item in lookup.assess(items)], measurements
+        )
+        for name, measurements in quota_measurements(model, lookup).items()
+    }
+
+
+def registry_reports(model: Any, lookup: Any) -> dict[str, Any]:
+    """Everything the lab reads from its registry, for the providers registered in ``lookup``.
+
+    ``config providers`` prints ``providers``, and ``config providers --capability`` each entry
+    of ``capabilities``; the probes look providers up by ID.
+    """
+    return {
+        "providers": [item.describe() for item in lookup.PROVIDERS.values()],
+        "capabilities": {
+            capability.value: [
+                {"provider": name, "evidence": evidence.value}
+                for name, evidence in lookup.providers_for(capability)
+            ]
+            for capability in model.Capability
+        },
+        "lookups": [
+            provider_outcome(lambda name: lookup.provider(name) is lookup.PROVIDERS[name], name)
+            for name in [*lookup.PROVIDERS, "nowhere", "", "EXAMPLE-SQL"]
+        ],
+        "assessments": assessment_reports(model, lookup),
+    }
+
+
+PUBLIC_FIELDS = ("provider", "supplier", "capabilities", "quotas", "category", "engine")
+"""The fields of a provider report that hold only public vendor facts."""
+
+
+def assessment_digest(outcome: list[Any]) -> list[Any]:
+    """An ``ok`` outcome as its number of assessments and the SHA-256 of their JSON; an error as is.
+
+    The JSON keeps the key order, so the digest covers it as well as every value.
+    """
+    if outcome[0] != "ok":
+        return outcome
+    text = json.dumps(outcome[1])
+    return ["ok", len(outcome[1]), hashlib.sha256(text.encode("ascii")).hexdigest()]
+
+
+def documented_reports(model: Any, lookup: Any) -> dict[str, Any]:
+    """The public vendor facts of the registered providers that have quotas, and assessments.
+
+    Evidence a deployment verified is shown as ``documented``. The service, plan, settings file,
+    spending guard, documentation page, status, authentication and setting names describe a
+    deployment and are left out, as are the providers without quotas. Assessments are digested
+    (see :func:`assessment_digest`): ``registry_reports`` shows them in full.
+    """
+    profiles: list[dict[str, Any]] = []
+    for item in lookup.PROVIDERS.values():
+        if item.quotas:
+            described = item.describe()
+            described["capabilities"] = {
+                name: "documented" if evidence == "verified" else evidence
+                for name, evidence in described["capabilities"].items()
+            }
+            profiles.append({field: described[field] for field in PUBLIC_FIELDS})
+    assessments = assessment_reports(model, lookup)
+    return {
+        "profiles": profiles,
+        "assessments": {name: assessment_digest(item) for name, item in assessments.items()},
+    }
+
+
+# Frozen from the lab: registry_reports(lab, lab) with PROVIDERS = example_providers(lab).
+EXAMPLE_REGISTRY_REPORTS: dict[str, Any] = {
+    "providers": [
+        {
+            "provider": "example-object-store",
+            "supplier": "Example Cloud",
+            "service": "Example object storage (S3-compatible API)",
+            "plan": "Example free tier",
+            "env_file": ".env.example",
+            "capabilities": {
+                "object-storage": "verified",
+                "relational-sql": "unknown",
+                "transactions": "unknown",
+                "distributed-transactions": "unknown",
+                "columnar-analytics": "unknown",
+                "json-documents": "unknown",
+                "vector-storage": "unknown",
+                "vector-similarity": "unknown",
+                "vector-index": "unknown",
+                "full-text-search": "unknown",
+                "document-store": "unknown",
+                "change-streams": "unknown",
+                "hybrid-execution": "unknown",
+                "iceberg-tables": "unknown",
+                "ducklake-tables": "unknown",
+                "event-broker": "unknown",
+            },
+            "quotas": [
+                {
+                    "metric": "storage",
+                    "limit": 10000000000,
+                    "unit": "bytes",
+                    "period": "month-average",
+                    "scope": "account",
+                    "source": "https://example.invalid/pricing",
+                    "note": "Example storage note.",
+                },
+                {
+                    "metric": "class-a-operations",
+                    "limit": 1000000,
+                    "unit": "operations",
+                    "period": "month",
+                    "scope": "account",
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "metric": "egress",
+                    "limit": 500000000.0,
+                    "unit": "bytes",
+                    "period": "rolling-7-days",
+                    "scope": "account",
+                    "source": "https://example.invalid/limits",
+                },
+            ],
+            "spending_guard": "Example guard: usage beyond the free tier is refused.",
+            "docs": "docs/example-object-store.md",
+            "category": "object-storage",
+            "engine": "example-s3",
+            "status": "operational",
+            "auth": "Example access keys, one pair per role",
+            "credential_references": ["EXAMPLE_ACCESS_KEY_ID", "EXAMPLE_SECRET_ACCESS_KEY"],
+        },
+        {
+            "provider": "example-sql",
+            "supplier": "Example Databases",
+            "service": "Example serverless SQL (database example_db)",
+            "plan": "Example plan with a $0 limit",
+            "env_file": ".env.example-sql",
+            "capabilities": {
+                "object-storage": "unknown",
+                "relational-sql": "verified",
+                "transactions": "verified",
+                "distributed-transactions": "unknown",
+                "columnar-analytics": "unknown",
+                "json-documents": "documented",
+                "vector-storage": "unknown",
+                "vector-similarity": "unknown",
+                "vector-index": "documented",
+                "full-text-search": "documented",
+                "document-store": "unsupported",
+                "change-streams": "unknown",
+                "hybrid-execution": "unknown",
+                "iceberg-tables": "unknown",
+                "ducklake-tables": "unknown",
+                "event-broker": "unknown",
+            },
+            "quotas": [
+                {
+                    "metric": "storage",
+                    "limit": 5368709120,
+                    "unit": "bytes",
+                    "period": "instant",
+                    "scope": "project",
+                    "source": "https://example.invalid/limits",
+                    "note": "Writes fail when it is exceeded.",
+                },
+                {
+                    "metric": "compute",
+                    "limit": 100,
+                    "unit": "cu-hours",
+                    "period": "month",
+                    "scope": "project",
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "metric": "connections",
+                    "limit": 400,
+                    "unit": "connections",
+                    "period": "instant",
+                    "scope": "instance",
+                    "source": "https://example.invalid/limits",
+                },
+            ],
+            "spending_guard": "Example guard: the monthly limit stays at $0.",
+            "docs": "docs/example-sql.md",
+            "category": "relational",
+            "engine": "example-sql",
+            "status": "unverified",
+            "auth": "Example reader and writer users",
+            "credential_references": ["EXAMPLE_READER_USER", "EXAMPLE_READER_PASSWORD"],
+        },
+        {
+            "provider": "example-local",
+            "supplier": "Example Software",
+            "service": "Example local document store",
+            "plan": "Self-hosted",
+            "env_file": None,
+            "capabilities": {
+                "object-storage": "unknown",
+                "relational-sql": "unknown",
+                "transactions": "unknown",
+                "distributed-transactions": "unknown",
+                "columnar-analytics": "unknown",
+                "json-documents": "unknown",
+                "vector-storage": "unknown",
+                "vector-similarity": "unknown",
+                "vector-index": "unknown",
+                "full-text-search": "unknown",
+                "document-store": "documented",
+                "change-streams": "unknown",
+                "hybrid-execution": "unknown",
+                "iceberg-tables": "unknown",
+                "ducklake-tables": "unknown",
+                "event-broker": "unknown",
+            },
+            "quotas": [],
+            "spending_guard": "Runs locally.",
+            "docs": "docs/example-local.md",
+            "category": "document",
+            "engine": "example-documents",
+            "status": "local",
+            "auth": "Example loopback connection",
+            "credential_references": [],
+        },
+        {
+            "provider": "example-inactive-broker",
+            "supplier": "Example Cloud",
+            "service": "Example broker (not provisioned)",
+            "plan": "Not provisioned",
+            "env_file": ".env.example",
+            "capabilities": {
+                "object-storage": "documented",
+                "relational-sql": "unknown",
+                "transactions": "unknown",
+                "distributed-transactions": "unknown",
+                "columnar-analytics": "unknown",
+                "json-documents": "unknown",
+                "vector-storage": "unknown",
+                "vector-similarity": "unknown",
+                "vector-index": "unknown",
+                "full-text-search": "unknown",
+                "document-store": "unknown",
+                "change-streams": "unknown",
+                "hybrid-execution": "unknown",
+                "iceberg-tables": "unknown",
+                "ducklake-tables": "unknown",
+                "event-broker": "documented",
+            },
+            "quotas": [
+                {
+                    "metric": "messages",
+                    "limit": 10000000,
+                    "unit": "messages",
+                    "period": "month",
+                    "scope": "project",
+                    "source": "https://example.invalid/pricing",
+                }
+            ],
+            "spending_guard": "Inactive.",
+            "docs": "docs/example-broker.md",
+            "category": "event-broker",
+            "engine": "example-broker",
+            "status": "inactive",
+            "auth": "",
+            "credential_references": [],
+        },
+        {
+            "provider": "another-example-documents",
+            "supplier": "Another Example",
+            "service": "Another example document database",
+            "plan": "Free",
+            "env_file": ".env.another-example",
+            "capabilities": {
+                "object-storage": "unknown",
+                "relational-sql": "unsupported",
+                "transactions": "documented",
+                "distributed-transactions": "unknown",
+                "columnar-analytics": "unknown",
+                "json-documents": "verified",
+                "vector-storage": "unknown",
+                "vector-similarity": "unknown",
+                "vector-index": "unknown",
+                "full-text-search": "documented",
+                "document-store": "verified",
+                "change-streams": "documented",
+                "hybrid-execution": "unknown",
+                "iceberg-tables": "unknown",
+                "ducklake-tables": "unknown",
+                "event-broker": "unknown",
+            },
+            "quotas": [
+                {
+                    "metric": "storage",
+                    "limit": 1073741824,
+                    "unit": "bytes",
+                    "period": "instant",
+                    "scope": "database",
+                    "source": "https://example.invalid/pricing",
+                    "note": "Documents plus index entries.",
+                },
+                {
+                    "metric": "document-reads",
+                    "limit": 50000,
+                    "unit": "operations",
+                    "period": "day-pacific",
+                    "scope": "project",
+                    "source": "https://example.invalid/pricing",
+                },
+            ],
+            "spending_guard": "Example guard: no billing account.",
+            "docs": "docs/another-example.md",
+            "category": "document",
+            "engine": "example-documents",
+            "status": "operational",
+            "auth": "Example database user",
+            "credential_references": ["ANOTHER_EXAMPLE_USERNAME"],
+        },
+    ],
+    "capabilities": {
+        "object-storage": [{"provider": "example-object-store", "evidence": "verified"}],
+        "relational-sql": [{"provider": "example-sql", "evidence": "verified"}],
+        "transactions": [
+            {"provider": "example-sql", "evidence": "verified"},
+            {"provider": "another-example-documents", "evidence": "documented"},
+        ],
+        "distributed-transactions": [],
+        "columnar-analytics": [],
+        "json-documents": [
+            {"provider": "another-example-documents", "evidence": "verified"},
+            {"provider": "example-sql", "evidence": "documented"},
+        ],
+        "vector-storage": [],
+        "vector-similarity": [],
+        "vector-index": [{"provider": "example-sql", "evidence": "documented"}],
+        "full-text-search": [
+            {"provider": "another-example-documents", "evidence": "documented"},
+            {"provider": "example-sql", "evidence": "documented"},
+        ],
+        "document-store": [
+            {"provider": "another-example-documents", "evidence": "verified"},
+            {"provider": "example-local", "evidence": "documented"},
+        ],
+        "change-streams": [{"provider": "another-example-documents", "evidence": "documented"}],
+        "hybrid-execution": [],
+        "iceberg-tables": [],
+        "ducklake-tables": [],
+        "event-broker": [],
+    },
+    "lookups": [
+        ["ok", True],
+        ["ok", True],
+        ["ok", True],
+        ["ok", True],
+        ["ok", True],
+        [
+            "error",
+            "KeyError",
+            "\"Unknown provider 'nowhere'; known: another-example-documents, "
+            'example-inactive-broker, example-local, example-object-store, example-sql."',
+        ],
+        [
+            "error",
+            "KeyError",
+            "\"Unknown provider ''; known: another-example-documents, example-inactive-broker, "
+            'example-local, example-object-store, example-sql."',
+        ],
+        [
+            "error",
+            "KeyError",
+            "\"Unknown provider 'EXAMPLE-SQL'; known: another-example-documents, "
+            'example-inactive-broker, example-local, example-object-store, example-sql."',
+        ],
+    ],
+    "assessments": {
+        "none": [
+            "ok",
+            [
+                {
+                    "provider": "example-object-store",
+                    "metric": "storage",
+                    "limit": 10000000000,
+                    "unit": "bytes",
+                    "period": "month-average",
+                    "used": None,
+                    "basis": None,
+                    "ratio": None,
+                    "action": "unknown",
+                    "confirms_capacity": False,
+                    "method": None,
+                    "measured_at": None,
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "provider": "example-object-store",
+                    "metric": "class-a-operations",
+                    "limit": 1000000,
+                    "unit": "operations",
+                    "period": "month",
+                    "used": None,
+                    "basis": None,
+                    "ratio": None,
+                    "action": "unknown",
+                    "confirms_capacity": False,
+                    "method": None,
+                    "measured_at": None,
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "provider": "example-object-store",
+                    "metric": "egress",
+                    "limit": 500000000.0,
+                    "unit": "bytes",
+                    "period": "rolling-7-days",
+                    "used": None,
+                    "basis": None,
+                    "ratio": None,
+                    "action": "unknown",
+                    "confirms_capacity": False,
+                    "method": None,
+                    "measured_at": None,
+                    "source": "https://example.invalid/limits",
+                },
+                {
+                    "provider": "example-sql",
+                    "metric": "storage",
+                    "limit": 5368709120,
+                    "unit": "bytes",
+                    "period": "instant",
+                    "used": None,
+                    "basis": None,
+                    "ratio": None,
+                    "action": "unknown",
+                    "confirms_capacity": False,
+                    "method": None,
+                    "measured_at": None,
+                    "source": "https://example.invalid/limits",
+                },
+                {
+                    "provider": "example-sql",
+                    "metric": "compute",
+                    "limit": 100,
+                    "unit": "cu-hours",
+                    "period": "month",
+                    "used": None,
+                    "basis": None,
+                    "ratio": None,
+                    "action": "unknown",
+                    "confirms_capacity": False,
+                    "method": None,
+                    "measured_at": None,
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "provider": "example-sql",
+                    "metric": "connections",
+                    "limit": 400,
+                    "unit": "connections",
+                    "period": "instant",
+                    "used": None,
+                    "basis": None,
+                    "ratio": None,
+                    "action": "unknown",
+                    "confirms_capacity": False,
+                    "method": None,
+                    "measured_at": None,
+                    "source": "https://example.invalid/limits",
+                },
+                {
+                    "provider": "example-inactive-broker",
+                    "metric": "messages",
+                    "limit": 10000000,
+                    "unit": "messages",
+                    "period": "month",
+                    "used": None,
+                    "basis": None,
+                    "ratio": None,
+                    "action": "unknown",
+                    "confirms_capacity": False,
+                    "method": None,
+                    "measured_at": None,
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "provider": "another-example-documents",
+                    "metric": "storage",
+                    "limit": 1073741824,
+                    "unit": "bytes",
+                    "period": "instant",
+                    "used": None,
+                    "basis": None,
+                    "ratio": None,
+                    "action": "unknown",
+                    "confirms_capacity": False,
+                    "method": None,
+                    "measured_at": None,
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "provider": "another-example-documents",
+                    "metric": "document-reads",
+                    "limit": 50000,
+                    "unit": "operations",
+                    "period": "day-pacific",
+                    "used": None,
+                    "basis": None,
+                    "ratio": None,
+                    "action": "unknown",
+                    "confirms_capacity": False,
+                    "method": None,
+                    "measured_at": None,
+                    "source": "https://example.invalid/pricing",
+                },
+            ],
+        ],
+        "sweep": [
+            "ok",
+            [
+                {
+                    "provider": "example-object-store",
+                    "metric": "storage",
+                    "limit": 10000000000,
+                    "unit": "bytes",
+                    "period": "month-average",
+                    "used": 0,
+                    "basis": "measured",
+                    "ratio": 0.0,
+                    "action": "ok",
+                    "confirms_capacity": True,
+                    "method": "example-method-0",
+                    "measured_at": None,
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "provider": "example-object-store",
+                    "metric": "class-a-operations",
+                    "limit": 1000000,
+                    "unit": "operations",
+                    "period": "month",
+                    "used": 500000.0,
+                    "basis": "lower-bound",
+                    "ratio": 0.5,
+                    "action": "ok",
+                    "confirms_capacity": False,
+                    "method": "example-method-1",
+                    "measured_at": "2026-12-06T00:00:00Z",
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "provider": "example-object-store",
+                    "metric": "egress",
+                    "limit": 500000000.0,
+                    "unit": "bytes",
+                    "period": "rolling-7-days",
+                    "used": 349950000.0,
+                    "basis": "estimated",
+                    "ratio": 0.6999,
+                    "action": "ok",
+                    "confirms_capacity": False,
+                    "method": "example-method-2",
+                    "measured_at": None,
+                    "source": "https://example.invalid/limits",
+                },
+                {
+                    "provider": "example-sql",
+                    "metric": "storage",
+                    "limit": 5368709120,
+                    "unit": "bytes",
+                    "period": "instant",
+                    "used": 3758096384.0,
+                    "basis": "measured",
+                    "ratio": 0.7,
+                    "action": "info",
+                    "confirms_capacity": True,
+                    "method": "example-method-3",
+                    "measured_at": "2026-12-06T00:00:00Z",
+                    "source": "https://example.invalid/limits",
+                },
+                {
+                    "provider": "example-sql",
+                    "metric": "compute",
+                    "limit": 100,
+                    "unit": "cu-hours",
+                    "period": "month",
+                    "used": 84.99,
+                    "basis": "lower-bound",
+                    "ratio": 0.8499,
+                    "action": "info",
+                    "confirms_capacity": False,
+                    "method": "example-method-4",
+                    "measured_at": None,
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "provider": "example-sql",
+                    "metric": "connections",
+                    "limit": 400,
+                    "unit": "connections",
+                    "period": "instant",
+                    "used": 340.0,
+                    "basis": "estimated",
+                    "ratio": 0.85,
+                    "action": "restrict-large",
+                    "confirms_capacity": False,
+                    "method": "example-method-5",
+                    "measured_at": "2026-12-06T00:00:00Z",
+                    "source": "https://example.invalid/limits",
+                },
+                {
+                    "provider": "example-inactive-broker",
+                    "metric": "messages",
+                    "limit": 10000000,
+                    "unit": "messages",
+                    "period": "month",
+                    "used": 9499000.0,
+                    "basis": "measured",
+                    "ratio": 0.9499,
+                    "action": "restrict-large",
+                    "confirms_capacity": False,
+                    "method": "example-method-6",
+                    "measured_at": None,
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "provider": "another-example-documents",
+                    "metric": "storage",
+                    "limit": 1073741824,
+                    "unit": "bytes",
+                    "period": "instant",
+                    "used": 1020054732.8,
+                    "basis": "lower-bound",
+                    "ratio": 0.95,
+                    "action": "stop-non-essential",
+                    "confirms_capacity": False,
+                    "method": "example-method-7",
+                    "measured_at": "2026-12-06T00:00:00Z",
+                    "source": "https://example.invalid/pricing",
+                },
+                {
+                    "provider": "another-example-documents",
+                    "metric": "document-reads",
+                    "limit": 50000,
+                    "unit": "operations",
+                    "period": "day-pacific",
+                    "used": 60000.0,
+                    "basis": "estimated",
+                    "ratio": 1.2,
+                    "action": "stop-non-essential",
+                    "confirms_capacity": False,
+                    "method": "example-method-8",
+                    "measured_at": None,
+                    "source": "https://example.invalid/pricing",
+                },
+            ],
+        ],
+        "unknown-provider": [
+            "error",
+            "KeyError",
+            "\"Unknown provider 'nowhere' in measurements.\"",
+        ],
+        "unknown-provider-and-metric": [
+            "error",
+            "KeyError",
+            "\"Unknown provider 'nowhere' in measurements.\"",
+        ],
+        "unknown-metric": [
+            "error",
+            "KeyError",
+            "\"example-object-store has no quota named 'nothing'.\"",
+        ],
+        "wrong-unit": [
+            "error",
+            "ValueError",
+            "example-object-store storage must be measured in bytes.",
+        ],
+        "wrong-unit-and-negative": [
+            "error",
+            "ValueError",
+            "example-object-store storage must be measured in bytes.",
+        ],
+        "negative": ["error", "ValueError", "example-object-store storage cannot be negative."],
+        "duplicate": [
+            "error",
+            "ValueError",
+            "Duplicate measurement for example-object-store storage.",
+        ],
+        "duplicate-not-measured": [
+            "error",
+            "ValueError",
+            "Duplicate measurement for example-object-store storage.",
+        ],
+        "valid-then-invalid": [
+            "error",
+            "KeyError",
+            "\"example-object-store has no quota named 'nothing'.\"",
+        ],
+    },
+}
+
+# Frozen from the lab: documented_reports(lab, lab) over the lab's own PROVIDERS.
+LAB_REGISTRY_DOCUMENTED: dict[str, Any] = {
+    "profiles": [
+        {
+            "provider": "cloudflare-r2",
+            "supplier": "Cloudflare",
+            "capabilities": {
+                "object-storage": "documented",
+                "relational-sql": "unknown",
+                "transactions": "unknown",
+                "distributed-transactions": "unknown",
+                "columnar-analytics": "unknown",
+                "json-documents": "unknown",
+                "vector-storage": "unknown",
+                "vector-similarity": "unknown",
+                "vector-index": "unknown",
+                "full-text-search": "unknown",
+                "document-store": "unknown",
+                "change-streams": "unknown",
+                "hybrid-execution": "unknown",
+                "iceberg-tables": "unknown",
+                "ducklake-tables": "unknown",
+                "event-broker": "unknown",
+            },
+            "quotas": [
+                {
+                    "metric": "storage",
+                    "limit": 10000000000,
+                    "unit": "bytes",
+                    "period": "month-average",
+                    "scope": "account",
+                    "source": "https://developers.cloudflare.com/r2/pricing/",
+                    "note": "10 GB-month of Standard storage.",
+                },
+                {
+                    "metric": "class-a-operations",
+                    "limit": 1000000,
+                    "unit": "operations",
+                    "period": "month",
+                    "scope": "account",
+                    "source": "https://developers.cloudflare.com/r2/pricing/",
+                    "note": "Writes, lists and other mutating operations.",
+                },
+                {
+                    "metric": "class-b-operations",
+                    "limit": 10000000,
+                    "unit": "operations",
+                    "period": "month",
+                    "scope": "account",
+                    "source": "https://developers.cloudflare.com/r2/pricing/",
+                    "note": "Reads (GET/HEAD).",
+                },
+            ],
+            "category": "object-storage",
+            "engine": "r2",
+        },
+        {
+            "provider": "neon",
+            "supplier": "Neon",
+            "capabilities": {
+                "object-storage": "unknown",
+                "relational-sql": "documented",
+                "transactions": "documented",
+                "distributed-transactions": "unknown",
+                "columnar-analytics": "unknown",
+                "json-documents": "documented",
+                "vector-storage": "unknown",
+                "vector-similarity": "unknown",
+                "vector-index": "unknown",
+                "full-text-search": "documented",
+                "document-store": "unknown",
+                "change-streams": "unknown",
+                "hybrid-execution": "unknown",
+                "iceberg-tables": "unknown",
+                "ducklake-tables": "unknown",
+                "event-broker": "unknown",
+            },
+            "quotas": [
+                {
+                    "metric": "storage",
+                    "limit": 1000000000,
+                    "unit": "bytes",
+                    "period": "instant",
+                    "scope": "project",
+                    "source": "https://neon.com/docs/introduction/plans",
+                    "note": "Writes fail when the project exceeds its storage allowance.",
+                },
+                {
+                    "metric": "compute",
+                    "limit": 100,
+                    "unit": "cu-hours",
+                    "period": "month",
+                    "scope": "project",
+                    "source": "https://neon.com/docs/introduction/plans",
+                    "note": "Compute is suspended (SQLSTATE 53000) when exhausted.",
+                },
+                {
+                    "metric": "network-transfer",
+                    "limit": 5000000000,
+                    "unit": "bytes",
+                    "period": "month",
+                    "scope": "project",
+                    "source": "https://neon.com/docs/introduction/plans",
+                },
+                {
+                    "metric": "branches",
+                    "limit": 10,
+                    "unit": "branches",
+                    "period": "instant",
+                    "scope": "project",
+                    "source": "https://neon.com/docs/introduction/plans",
+                },
+            ],
+            "category": "relational",
+            "engine": "postgresql",
+        },
+        {
+            "provider": "tidb-starter",
+            "supplier": "PingCAP",
+            "capabilities": {
+                "object-storage": "unknown",
+                "relational-sql": "documented",
+                "transactions": "documented",
+                "distributed-transactions": "documented",
+                "columnar-analytics": "documented",
+                "json-documents": "documented",
+                "vector-storage": "documented",
+                "vector-similarity": "documented",
+                "vector-index": "documented",
+                "full-text-search": "documented",
+                "document-store": "unknown",
+                "change-streams": "unknown",
+                "hybrid-execution": "unknown",
+                "iceberg-tables": "unknown",
+                "ducklake-tables": "unknown",
+                "event-broker": "unknown",
+            },
+            "quotas": [
+                {
+                    "metric": "row-storage",
+                    "limit": 5368709120,
+                    "unit": "bytes",
+                    "period": "instant",
+                    "scope": "instance",
+                    "source": "https://docs.pingcap.com/tidbcloud/tidb-cloud-billing/",
+                    "note": "Free allowance for each of the first five instances.",
+                },
+                {
+                    "metric": "columnar-storage",
+                    "limit": 5368709120,
+                    "unit": "bytes",
+                    "period": "instant",
+                    "scope": "instance",
+                    "source": "https://docs.pingcap.com/tidbcloud/tidb-cloud-billing/",
+                    "note": "TiFlash replicas; Starter keeps two replicas of each table.",
+                },
+                {
+                    "metric": "request-units",
+                    "limit": 50000000,
+                    "unit": "request-units",
+                    "period": "month",
+                    "scope": "instance",
+                    "source": "https://docs.pingcap.com/tidbcloud/tidb-cloud-billing/",
+                    "note": "New connections are refused when exhausted at $0.",
+                },
+                {
+                    "metric": "connections",
+                    "limit": 400,
+                    "unit": "connections",
+                    "period": "instant",
+                    "scope": "instance",
+                    "source": "https://docs.pingcap.com/tidbcloud/serverless-limitations/",
+                },
+            ],
+            "category": "relational",
+            "engine": "tidb",
+        },
+        {
+            "provider": "mongodb-atlas",
+            "supplier": "MongoDB",
+            "capabilities": {
+                "object-storage": "unknown",
+                "relational-sql": "unsupported",
+                "transactions": "documented",
+                "distributed-transactions": "unknown",
+                "columnar-analytics": "unknown",
+                "json-documents": "documented",
+                "vector-storage": "documented",
+                "vector-similarity": "documented",
+                "vector-index": "documented",
+                "full-text-search": "documented",
+                "document-store": "documented",
+                "change-streams": "documented",
+                "hybrid-execution": "unknown",
+                "iceberg-tables": "unknown",
+                "ducklake-tables": "unknown",
+                "event-broker": "unknown",
+            },
+            "quotas": [
+                {
+                    "metric": "storage",
+                    "limit": 500000000.0,
+                    "unit": "bytes",
+                    "period": "instant",
+                    "scope": "cluster",
+                    "source": "https://www.mongodb.com/docs/atlas/reference/free-shared-limitations/",
+                    "note": "Documented as 0.5 GB; writes are refused once it is exceeded.",
+                },
+                {
+                    "metric": "connections",
+                    "limit": 500,
+                    "unit": "connections",
+                    "period": "instant",
+                    "scope": "cluster",
+                    "source": "https://www.mongodb.com/docs/atlas/reference/free-shared-limitations/",
+                },
+                {
+                    "metric": "operations-per-second",
+                    "limit": 100,
+                    "unit": "operations",
+                    "period": "second",
+                    "scope": "cluster",
+                    "source": "https://www.mongodb.com/docs/atlas/reference/free-shared-limitations/",
+                    "note": "Operations beyond the rate are throttled.",
+                },
+                {
+                    "metric": "data-transfer-in",
+                    "limit": 10000000000,
+                    "unit": "bytes",
+                    "period": "rolling-7-days",
+                    "scope": "cluster",
+                    "source": "https://www.mongodb.com/docs/atlas/reference/free-shared-limitations/",
+                },
+                {
+                    "metric": "data-transfer-out",
+                    "limit": 10000000000,
+                    "unit": "bytes",
+                    "period": "rolling-7-days",
+                    "scope": "cluster",
+                    "source": "https://www.mongodb.com/docs/atlas/reference/free-shared-limitations/",
+                },
+                {
+                    "metric": "databases",
+                    "limit": 100,
+                    "unit": "databases",
+                    "period": "instant",
+                    "scope": "cluster",
+                    "source": "https://www.mongodb.com/docs/atlas/reference/free-shared-limitations/",
+                },
+                {
+                    "metric": "collections",
+                    "limit": 500,
+                    "unit": "collections",
+                    "period": "instant",
+                    "scope": "cluster",
+                    "source": "https://www.mongodb.com/docs/atlas/reference/free-shared-limitations/",
+                },
+                {
+                    "metric": "search-indexes",
+                    "limit": 3,
+                    "unit": "indexes",
+                    "period": "instant",
+                    "scope": "cluster",
+                    "source": "https://www.mongodb.com/docs/atlas/atlas-search/limitations/",
+                    "note": "Atlas Search and Vector Search indexes combined.",
+                },
+            ],
+            "category": "document",
+            "engine": "mongodb",
+        },
+        {
+            "provider": "motherduck",
+            "supplier": "MotherDuck",
+            "capabilities": {
+                "object-storage": "unknown",
+                "relational-sql": "documented",
+                "transactions": "documented",
+                "distributed-transactions": "unknown",
+                "columnar-analytics": "documented",
+                "json-documents": "documented",
+                "vector-storage": "documented",
+                "vector-similarity": "documented",
+                "vector-index": "unknown",
+                "full-text-search": "unknown",
+                "document-store": "unsupported",
+                "change-streams": "unknown",
+                "hybrid-execution": "documented",
+                "iceberg-tables": "documented",
+                "ducklake-tables": "documented",
+                "event-broker": "unknown",
+            },
+            "quotas": [
+                {
+                    "metric": "storage",
+                    "limit": 10000000000,
+                    "unit": "bytes",
+                    "period": "month-average",
+                    "scope": "organization",
+                    "source": "https://motherduck.com/pricing/",
+                    "note": "10 GB included on Lite.",
+                },
+                {
+                    "metric": "compute",
+                    "limit": 10,
+                    "unit": "cu-hours",
+                    "period": "month",
+                    "scope": "organization",
+                    "source": "https://motherduck.com/docs/about-motherduck/billing/pricing/",
+                    "note": "10 Compute Unit hours of Pulse per month.",
+                },
+                {
+                    "metric": "users",
+                    "limit": 3,
+                    "unit": "users",
+                    "period": "instant",
+                    "scope": "organization",
+                    "source": "https://motherduck.com/docs/about-motherduck/billing/pricing/",
+                },
+                {
+                    "metric": "service-accounts",
+                    "limit": 2,
+                    "unit": "accounts",
+                    "period": "instant",
+                    "scope": "organization",
+                    "source": "https://motherduck.com/docs/about-motherduck/billing/pricing/",
+                },
+            ],
+            "category": "analytical",
+            "engine": "duckdb",
+        },
+        {
+            "provider": "bigquery",
+            "supplier": "Google Cloud",
+            "capabilities": {
+                "object-storage": "unknown",
+                "relational-sql": "documented",
+                "transactions": "unsupported",
+                "distributed-transactions": "unknown",
+                "columnar-analytics": "documented",
+                "json-documents": "documented",
+                "vector-storage": "unknown",
+                "vector-similarity": "unknown",
+                "vector-index": "unknown",
+                "full-text-search": "documented",
+                "document-store": "unsupported",
+                "change-streams": "unknown",
+                "hybrid-execution": "unknown",
+                "iceberg-tables": "unsupported",
+                "ducklake-tables": "unknown",
+                "event-broker": "unknown",
+            },
+            "quotas": [
+                {
+                    "metric": "storage-lifetime",
+                    "limit": 10737418240,
+                    "unit": "bytes",
+                    "period": "lifetime",
+                    "scope": "project",
+                    "source": "https://docs.cloud.google.com/bigquery/docs/sandbox",
+                    "note": "A lifetime Sandbox allowance: deleting or expiring data does "
+                    "not refund it.",
+                },
+                {
+                    "metric": "query-bytes",
+                    "limit": 1099511627776,
+                    "unit": "bytes",
+                    "period": "month",
+                    "scope": "project",
+                    "source": "https://docs.cloud.google.com/bigquery/docs/sandbox",
+                    "note": "1 TiB of processed query data per month; at least 10 MiB per "
+                    "table per query.",
+                },
+            ],
+            "category": "analytical",
+            "engine": "bigquery",
+        },
+        {
+            "provider": "firestore",
+            "supplier": "Google Cloud",
+            "capabilities": {
+                "object-storage": "unknown",
+                "relational-sql": "unsupported",
+                "transactions": "documented",
+                "distributed-transactions": "unknown",
+                "columnar-analytics": "unknown",
+                "json-documents": "documented",
+                "vector-storage": "unknown",
+                "vector-similarity": "unknown",
+                "vector-index": "unknown",
+                "full-text-search": "unsupported",
+                "document-store": "documented",
+                "change-streams": "documented",
+                "hybrid-execution": "unknown",
+                "iceberg-tables": "unknown",
+                "ducklake-tables": "unknown",
+                "event-broker": "unknown",
+            },
+            "quotas": [
+                {
+                    "metric": "storage",
+                    "limit": 1073741824,
+                    "unit": "bytes",
+                    "period": "instant",
+                    "scope": "database",
+                    "source": "https://firebase.google.com/docs/firestore/pricing",
+                    "note": "Documents plus index entries.",
+                },
+                {
+                    "metric": "document-reads",
+                    "limit": 50000,
+                    "unit": "operations",
+                    "period": "day-pacific",
+                    "scope": "project",
+                    "source": "https://firebase.google.com/docs/firestore/pricing",
+                    "note": "Resets at midnight Pacific time; every query costs at least one read.",
+                },
+                {
+                    "metric": "document-writes",
+                    "limit": 20000,
+                    "unit": "operations",
+                    "period": "day-pacific",
+                    "scope": "project",
+                    "source": "https://firebase.google.com/docs/firestore/pricing",
+                    "note": "Resets at midnight Pacific time.",
+                },
+                {
+                    "metric": "document-deletes",
+                    "limit": 20000,
+                    "unit": "operations",
+                    "period": "day-pacific",
+                    "scope": "project",
+                    "source": "https://firebase.google.com/docs/firestore/pricing",
+                    "note": "Resets at midnight Pacific time.",
+                },
+                {
+                    "metric": "outbound-transfer",
+                    "limit": 10737418240,
+                    "unit": "bytes",
+                    "period": "month",
+                    "scope": "project",
+                    "source": "https://firebase.google.com/docs/firestore/pricing",
+                },
+            ],
+            "category": "document",
+            "engine": "firestore",
+        },
+    ],
+    "assessments": {
+        "none": ["ok", 30, "29138cfc99b24e6571cab2810617a7ce390f1cd0fa19e2182e25a37f0394c37b"],
+        "sweep": ["ok", 30, "84a54b572f53d501861d1214250cedb12a4312ac693a3ace0c1c8efeb0af0c98"],
+        "unknown-provider": [
+            "error",
+            "KeyError",
+            "\"Unknown provider 'nowhere' in measurements.\"",
+        ],
+        "unknown-provider-and-metric": [
+            "error",
+            "KeyError",
+            "\"Unknown provider 'nowhere' in measurements.\"",
+        ],
+        "unknown-metric": ["error", "KeyError", "\"cloudflare-r2 has no quota named 'nothing'.\""],
+        "wrong-unit": ["error", "ValueError", "cloudflare-r2 storage must be measured in bytes."],
+        "wrong-unit-and-negative": [
+            "error",
+            "ValueError",
+            "cloudflare-r2 storage must be measured in bytes.",
+        ],
+        "negative": ["error", "ValueError", "cloudflare-r2 storage cannot be negative."],
+        "duplicate": ["error", "ValueError", "Duplicate measurement for cloudflare-r2 storage."],
+        "duplicate-not-measured": [
+            "error",
+            "ValueError",
+            "Duplicate measurement for cloudflare-r2 storage.",
+        ],
+        "valid-then-invalid": [
+            "error",
+            "KeyError",
+            "\"cloudflare-r2 has no quota named 'nothing'.\"",
+        ],
+    },
+}
+
+
+@pytest.fixture
+def empty_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing registered and no loaders; the registry is restored after the test."""
+    monkeypatch.setattr(provider_registry, "REGISTRATIONS", ExtensionPoint("test providers"))
+    monkeypatch.setattr(provider_registry, "_registered", {})
+
+
+@pytest.mark.usefixtures("empty_registry")
+@pytest.mark.parametrize("route", ["install_providers", "loader"])
+def test_registry_reports_for_the_same_providers_are_the_lab_s(route: str) -> None:
+    """Registered directly, or by a loader as the lab will, the providers give the lab's bytes."""
+    providers = example_providers(core_providers)
+    if route == "loader":
+        provider_registry.REGISTRATIONS.add_loader(
+            lambda: provider_registry.install_providers(providers)
+        )
+    else:
+        provider_registry.install_providers(providers)
+    _frozen(registry_reports(core_providers, provider_registry), EXAMPLE_REGISTRY_REPORTS)
+
+
+@pytest.mark.usefixtures("empty_registry")
+@pytest.mark.parametrize("with_quotaless", [False, True], ids=["profiles", "with-quotaless"])
+def test_the_documented_profiles_reproduce_the_lab_registry_s_public_bytes(
+    with_quotaless: bool,
+) -> None:
+    """Providers without quotas, such as the lab's local and inactive ones, change nothing."""
+    providers = dict(documented.PROFILES)
+    if with_quotaless:
+        local = example_providers(core_providers)["example-local"]
+        extra = [replace(local, provider_id=f"example-local-{index}") for index in range(4)]
+        names = list(providers)
+        providers = {
+            item.provider_id: item
+            for item in [
+                extra[0],
+                *(providers[name] for name in names[:5]),
+                extra[1],
+                *(providers[name] for name in names[5:]),
+                extra[2],
+                extra[3],
+            ]
+        }
+    provider_registry.install_providers(providers)
+    _frozen(documented_reports(core_providers, provider_registry), LAB_REGISTRY_DOCUMENTED)
+
+
+def test_every_registry_scenario_is_frozen() -> None:
+    names = set(EXAMPLE_REGISTRY_REPORTS["assessments"])
+    assert names == set(LAB_REGISTRY_DOCUMENTED["assessments"])
+    assert [item["provider"] for item in EXAMPLE_REGISTRY_REPORTS["providers"]] == list(
+        example_providers(core_providers)
+    )
+    assert [item["provider"] for item in LAB_REGISTRY_DOCUMENTED["profiles"]] == list(
+        documented.PROFILES
+    )
+    assert set(EXAMPLE_REGISTRY_REPORTS["capabilities"]) == {
+        item.value for item in core_providers.Capability
+    }
 
 
 def test_the_values_were_frozen_from_the_provenance_commit() -> None:

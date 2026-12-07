@@ -16,6 +16,8 @@ from typing import Any, cast
 import pytest
 from data_platform_core import observability as core_observability
 from data_platform_core.broker import store as core_broker
+from data_platform_core.config import extensions as core_extensions
+from data_platform_core.config import providers as core_providers
 from data_platform_core.metadata import store as core_metadata
 from data_platform_core.storage import store as core_store
 from dataexcept import DatabaseConnectionError, DependencyError
@@ -23,6 +25,8 @@ from dataexcept import DatabaseConnectionError, DependencyError
 import data_platform_connectors
 from data_platform_connectors.object_storage import local, s3
 from data_platform_connectors.object_storage.selection import S3Storage
+from data_platform_connectors.providers import documented
+from data_platform_connectors.providers import registry as provider_registry
 from data_platform_connectors.relational.postgresql import run_metadata
 from data_platform_connectors.streaming import kafka
 
@@ -260,3 +264,14 @@ def test_the_broker_and_run_store_contracts_are_core_s() -> None:
     assert isinstance(object.__new__(kafka.KafkaEventBroker), core_broker.EventBroker)
     store = run_metadata.PostgresRunStore(cast(Any, SimpleNamespace()))
     assert isinstance(store, core_metadata.RunStore)
+
+
+def test_the_provider_model_and_extension_point_are_core_s() -> None:
+    """The registry and the profiles use core's provider model and extension point, not copies."""
+    for name in ("Assessment", "Capability", "Evidence", "Measurement", "Provider"):
+        assert vars(provider_registry)[name] is getattr(core_providers, name), name
+    assert vars(provider_registry)["RegistryError"] is core_extensions.RegistryError
+    assert type(provider_registry.REGISTRATIONS) is core_extensions.ExtensionPoint
+    assert all(type(item) is core_providers.Provider for item in documented.PROFILES.values())
+    for item in documented.PROFILES.values():
+        assert all(type(quota) is core_providers.Quota for quota in item.quotas)

@@ -43,8 +43,10 @@ NO_EXTRA = (
     f"{PACKAGE}.analytical.motherduck.settings",
     f"{PACKAGE}.google.settings",
     f"{PACKAGE}.vector",
+    f"{PACKAGE}.providers.registry",
+    f"{PACKAGE}.providers.documented",
 )
-"""Settings and helper modules that need no extra: the standard library and core only."""
+"""Settings, helper and provider modules that need no extra: the standard library and core only."""
 
 
 def _module_name(path: Path) -> str:
@@ -122,6 +124,7 @@ def test_the_scan_sees_the_whole_package() -> None:
         f"{PACKAGE}.google",
         f"{PACKAGE}.streaming",
         f"{PACKAGE}.streaming.kafka",
+        f"{PACKAGE}.providers",
         *NO_EXTRA,
     } <= modules
 
@@ -154,7 +157,7 @@ def test_module_imports_only_what_its_layer_allows(path: Path) -> None:
 
 
 @pytest.mark.parametrize("module", NO_EXTRA)
-def test_settings_and_vector_modules_need_no_extra(module: str) -> None:
+def test_settings_vector_and_provider_modules_need_no_extra(module: str) -> None:
     """They import the standard library and core only, so no driver is ever needed for them."""
     path = SOURCE_ROOT.joinpath(*module.split(".")[1:]).with_suffix(".py")
     names = {name for _, name in _imported_names(ast.parse(path.read_text(encoding="utf-8")))}
@@ -201,6 +204,10 @@ def test_the_check_refuses_the_lab_and_higher_layers(package: str) -> None:
         ),
         ("from psycopg import sql\n", f"{PACKAGE}.relational.postgresql"),
         ("import psycopg\n", f"{PACKAGE}.relational"),
+        ("import boto3\n", f"{PACKAGE}.providers.registry"),
+        ("from pymongo import MongoClient\n", f"{PACKAGE}.providers.documented"),
+        ("from .registry import PROVIDERS\n", f"{PACKAGE}.providers.documented"),
+        ("import duckdb\n", f"{PACKAGE}.providers"),
     ],
 )
 def test_the_check_refuses_drivers_outside_their_extra_and_relative_imports(
