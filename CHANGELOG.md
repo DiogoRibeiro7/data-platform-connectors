@@ -36,6 +36,8 @@ come from the same source commit too, with only their imports changed, and bring
 The lab's CLI support, configuration CLI and TiDB CLI come from the same source commit as plain
 functions, with only their imports and the default source cache changed; they need no new extra
 and install no console script.
+The lab's MongoDB CLI comes from the same source commit as a plain function too, with only its
+imports changed; it needs no new extra.
 The lab's MotherDuck CLI comes from the same source commit as plain functions too, with only its
 imports and the default of `query --cache-root` changed; it needs no new extra.
 
@@ -303,6 +305,29 @@ imports and the default of `query --cache-root` changed; it needs no new extra.
   checks that they use core's provider model and `Rejected`, the registry's lookups, the shared
   support and the MySQL client. CI runs the TiDB CLI's `check` from the wheel with every extra,
   and `connect`, which exits 3 naming PyMySQL, without the `mysql` extra.
+- `cli.mongodb`: the MongoDB CLI (`check`, `connect`, `tier`, `access`, `capabilities`,
+  `inspect`, `quota`, `publish`, `reconcile`), the lab's module with only its imports changed, a
+  plain `main(argv, environ=..., driver=..., transport=...)` with no console script. It needs no
+  extra; the commands that open a database do so through `document.mongodb.store`, whose driver
+  needs `mongodb`.
+- Byte-equality tests frozen from the lab
+  ([`tests/test_lab_compatibility_cli_mongodb.py`](tests/test_lab_compatibility_cli_mongodb.py)),
+  in 81 cases, on Python 3.11 to 3.14: the `prog` string, help texts, messages, refusals and
+  sanitised errors, the exit codes, the JSON the commands print and write, every call the CLI
+  makes through a recording stand-in for PyMongo over an in-memory server and every request it
+  sends through a recording Atlas transport or `urlopen`, with the lab's `DEFAULT_CACHE` and
+  vector seed set, and argparse's version-specific usage wrapping and choice quoting normalised.
+  With this package's defaults the same cases give the same output, and only the cache passed to
+  the resolver and the probe vectors change.
+- Tests moved from the lab: the MongoDB CLI's tests that need no cluster
+  (`tests/test_cli_mongodb.py`), with neutral fixtures. New: the pins resolved by the installed
+  resolver with the default cache, and `quota` and `publish --apply` with no provider registered.
+- The dependency boundary test covers `cli.mongodb`, which imports the standard library, core and
+  this package only and reaches PyMongo through `document.mongodb.store`; the package test checks
+  that it uses core's provider model, `Rejected` and `PublicationError`, the registry's `assess`,
+  the shared support, and this package's MongoDB store, Atlas client, settings, capability and
+  quota modules and document publication. CI runs the MongoDB CLI's `check` from the wheel with
+  every extra, and `connect`, which exits 3 naming PyMongo, without the `mongodb` extra.
 
 ### Differs from data-platform-lab
 
@@ -411,6 +436,17 @@ imports and the default of `query --cache-root` changed; it needs no new extra.
   CLI's `capabilities`, `quota` and quota gate read the provider registry, as the lab's read the
   lab's. Until a deployment registers its providers, `providers` lists none and `quota` assesses
   nothing, and the TiDB commands raise the registry's `KeyError` for `tidb-starter`.
+- The MongoDB CLI's `prog` string, `data-platform-lab mongodb`, its module docstring, which names
+  it, and every help text and message.
+- The MongoDB CLI's `capabilities`, `quota` and the quota gate of `publish --apply` read the
+  provider registry, as the lab's read the lab's: with no `mongodb-atlas` registered they raise
+  the registry's `KeyError` ("Unknown provider 'mongodb-atlas'; known: ." from `capabilities`,
+  "Unknown provider 'mongodb-atlas' in measurements." from `quota` and the gate). On a local deployment, `publish --apply` raises "mongodb has no quota named
+  'storage'." unless the registered `mongodb` provider declares that quota, which the lab's does
+  not.
+- A command's options can be abbreviated (`capabilities --wait 5`), because only the top-level
+  parser sets `allow_abbrev=False`, and `publish --apply --batch-size 0` lets the publication's
+  `ValueError` ("batch_size must be from 1 to 1000.") through instead of printing a JSON error.
 
 ## [0.1.0] - 2026-12-07
 

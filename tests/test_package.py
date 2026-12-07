@@ -39,6 +39,7 @@ from data_platform_connectors.analytical.motherduck import publication as mother
 from data_platform_connectors.analytical.motherduck import quota as motherduck_quota
 from data_platform_connectors.analytical.motherduck import settings as motherduck_settings
 from data_platform_connectors.cli import config as cli_config
+from data_platform_connectors.cli import mongodb as cli_mongodb
 from data_platform_connectors.cli import motherduck as cli_motherduck
 from data_platform_connectors.cli import support as cli_support
 from data_platform_connectors.cli import tidb as cli_tidb
@@ -648,6 +649,36 @@ def test_the_capability_and_quota_modules_use_the_registry_core_and_the_store() 
     for name in ("MongoDocumentStore", "MongoStoreError"):
         assert vars(mongodb_quota)[name] is getattr(mongodb_store, name), name
     assert vars(mongodb_quota)["PROVIDER_ID"] == mongodb_settings.PROVIDER_ID == "mongodb-atlas"
+
+
+def test_the_mongodb_cli_uses_core_the_registry_and_the_document_modules() -> None:
+    """Nothing is copied: the CLI drives this package's store, Atlas client and publication."""
+    assert vars(cli_mongodb)["assess"] is provider_registry.assess
+    assert vars(cli_mongodb)["Action"] is core_providers.Action
+    assert vars(cli_mongodb)["gate"] is core_providers.gate
+    assert vars(cli_mongodb)["Rejected"] is core_errors.Rejected
+    assert vars(cli_mongodb)["PublicationError"] is core_tables.PublicationError
+    for name in ("emit", "add_pin_arguments", "pinned_source", "is_large"):
+        assert vars(cli_mongodb)[name] is getattr(cli_support, name), name
+    for name in ("EXIT_CONFIGURATION", "EXIT_DATABASE", "EXIT_REJECTED"):
+        assert vars(cli_mongodb)[name] is getattr(cli_support, name), name
+    for name in ("MongoDocumentStore", "MongoStoreError"):
+        assert vars(cli_mongodb)[name] is getattr(mongodb_store, name), name
+    for name in (
+        "AtlasApi",
+        "AtlasApiError",
+        "TierRejected",
+        "require_free_tier",
+        "runner_address",
+        "urllib_transport",
+    ):
+        assert vars(cli_mongodb)[name] is getattr(mongodb_atlas, name), name
+    for name in ("MongoSettings", "resolve_mongodb", "resolve_atlas_api"):
+        assert vars(cli_mongodb)[name] is getattr(mongodb_settings, name), name
+    for name in ("DocumentPlan", "publish", "verify"):
+        assert vars(cli_mongodb)[name] is getattr(publication, name), name
+    assert vars(cli_mongodb)["capabilities"] is mongodb_capabilities
+    assert vars(cli_mongodb)["quota"] is mongodb_quota
 
 
 def test_every_module_imports_without_the_duckdb_and_motherduck_extras() -> None:

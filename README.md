@@ -118,6 +118,11 @@ through `relational.mysql.client`, so only its connecting commands need `mysql`.
 pyarrow only through the engine and `analytical.motherduck.publication`. Its `check` and a
 `publish` preview need no extra, and the `motherduck` extra covers every other command.
 
+`cli.mongodb` connects through `document.mongodb.store`, so only the commands that open a
+database (`connect`, `capabilities`, `inspect`, `quota`, `publish --apply` and `reconcile`) need
+`mongodb`. `check` and a publication's preview need no extra, and `tier` and `access` reach the
+Atlas Administration API through `urllib`.
+
 ## Modules
 
 | Module | Contents |
@@ -139,6 +144,7 @@ pyarrow only through the engine and `analytical.motherduck.publication`. Its `ch
 | `data_platform_connectors.cli.support` | the provider CLIs' shared pieces: the exit codes (`EXIT_CONFIGURATION` 2, `EXIT_DATABASE` 3, `EXIT_REJECTED` 4), `emit` (one JSON document, optionally kept in a file), `add_pin_arguments` (exact catalogue and Parquet pins, whose default `--cache-root` is `DEFAULT_CACHE`, [below](#the-cli-source-cache-has-a-neutral-default)), `install_source_resolver` and `pinned_source`, which resolves pins through the resolver a deployment installs, and `is_large` |
 | `data_platform_connectors.cli.config` | the configuration CLI, `main(argv, environ=...)`: `files`, `check` (a storage role or named settings, never a value), `roles`, and `providers` and `quota` over the provider registry ([below](#the-configuration-and-tidb-clis-read-the-provider-registry)) |
 | `data_platform_connectors.cli.tidb` | the TiDB CLI, `main(argv, environ=...)`: `check`, `connect`, `identities`, `capabilities`, `publish`, `verify`, `tiflash` and `quota`, each printing one value-free JSON document, with the administrator refused in GitHub Actions and exact pins resolved through `cli.support` |
+| `data_platform_connectors.cli.mongodb` | the MongoDB CLI, `main(argv, environ=..., driver=..., transport=...)`: `check`, `connect`, `tier`, `access` (one temporary access-list entry for one public address), `capabilities`, `inspect`, `quota`, `publish` and `reconcile`, each printing one value-free JSON document; hosted writes need the Free tier read through the Atlas Administration API and pass a quota gate, and exact pins are resolved through `cli.support` ([below](#the-mongodb-cli-reads-the-provider-registry)) |
 | `data_platform_connectors.relational.postgresql.neon` | `neon_connection_urls`: the PostgreSQL URLs (`DATABASE_URL_UNPOOLED`, `DATABASE_URL`) from an explicit Neon-generated dotenv file, with errors that never echo a value |
 | `data_platform_connectors.relational.postgresql.run_metadata` | `PostgresRunStore`, core's `RunStore` in PostgreSQL: upserts run snapshots (warnings, errors and extra as JSONB), reads one run or the most recent, and claims a run with a session advisory lock; `connect` needs the `postgresql` extra |
 | `data_platform_connectors.document.mongodb.settings` | MongoDB settings: the connection string built at runtime from canonical parts (or a literal or legacy URI that must agree with them), `client_options()` for `pymongo.MongoClient`, and the Atlas Administration API service account |
@@ -519,6 +525,24 @@ kept: the `prog` strings `data-platform-lab config` and `data-platform-lab tidb`
 no resolver is installed ("the data-platform-lab entry point installs one"), and the `--dataset`
 example `gdp-resilience.wdi_observations`.
 
+The MongoDB CLI (`cli.mongodb`) is the lab's `mongodb/cli.py`, with only its imports changed. It
+stays a plain function, `main(argv, environ=..., driver=..., transport=...)`, that the lab's
+`data-platform-lab mongodb` keeps calling, and its module globals `time` and `pinned_source` stay
+module globals with the same names. The `prog` string, every help text, message, refusal and
+sanitised error, the exit codes, the JSON the commands print and write, every call the CLI makes
+through PyMongo and every request it sends to the Atlas Administration API are the lab's bytes:
+[`tests/test_lab_compatibility_cli_mongodb.py`](tests/test_lab_compatibility_cli_mongodb.py)
+freezes them in 81 cases, run against recording stand-ins for PyMongo and for the Administration
+API's transport and `urlopen`, from the same commit and on Python 3.11 to 3.14, with the lab's
+`DEFAULT_CACHE` and vector seed set; with this package's defaults only the cache passed to the
+resolver and the probe vectors sent to the server change. The strings that name the lab are kept
+for the same reason: the `prog` string `data-platform-lab mongodb` and the module docstring that
+names it, and, from the modules the CLI calls, a local deployment's client `appname`
+`data-platform-lab` and the access-list comment `data-platform-lab CI runner (temporary)`. Two lab behaviours are kept as
+well: an abbreviated option of a command (`capabilities --wait 5`) is accepted, because only the
+top-level parser refuses abbreviations, and `publish --apply --batch-size 0` lets the
+publication's `ValueError` through instead of exiting with a JSON error.
+
 ### TiDB capability reports need a registered provider
 
 `CapabilityReport.describe()` reads the documented evidence of `tidb-starter` through
@@ -606,6 +630,24 @@ registered, they raise the registry's `KeyError`, as the lab's would:
 ```text
 KeyError: "Unknown provider 'tidb-starter' in measurements."
 ```
+
+### The MongoDB CLI reads the provider registry
+
+`cli.mongodb`'s `capabilities` describes its report through the registry
+([above](#mongodb-capability-reports-need-a-registered-provider)), and its `quota` and the quota
+gate of `publish --apply` assess the figures with the registry's `assess`, as the lab's read the
+lab's registry. With no `mongodb-atlas` registered, each raises the registry's `KeyError`, as the
+lab's would: `capabilities` the lookup error shown above, and `quota` and the gate
+
+```text
+KeyError: "Unknown provider 'mongodb-atlas' in measurements."
+```
+
+A local deployment reports as the provider `mongodb`. Its `quota` prints the lab's "local
+deployment" note and assesses nothing, but its `publish --apply` still runs the quota gate, which
+raises `KeyError` unless a registered `mongodb` provider declares the quotas the figures name.
+The lab's own local provider declares none, so there the command raises
+`KeyError: "mongodb has no quota named 'storage'."`, and so it does here.
 
 ## Development
 
