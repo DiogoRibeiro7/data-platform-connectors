@@ -4,7 +4,7 @@ version = "0.2.0"
 description = "Database and storage adapters for the data platform; every driver is an optional extra."
 authors = []
 readme = "README.md"
-license = "MIT"
+license = "PolyForm-Noncommercial-1.0.0"
 packages = [{ include = "data_platform_connectors", from = "src" }]
 
 [tool.poetry.dependencies]
