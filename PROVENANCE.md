@@ -11,7 +11,8 @@ there unmodified.
 - Licence: MIT at extraction, with the source repository's copyright notice; the PolyForm
   Noncommercial License 1.0.0 since 2026-12-10 ([LICENSE](LICENSE)). Releases up to and
   including `v0.2.0` remain available under the MIT License.
-- Depends on: `data-platform-core` `v0.2.0`, whose 0.1.0 modules are unchanged. The lab modules
+- Depends on: `data-platform-core` `v0.2.1` (the code of `v0.2.0`, which connectors 0.2.0
+  pinned), whose 0.1.0 modules are unchanged. The lab modules
   this code imports from (`config/environment.py`, `config/errors.py`, `config/secrets.py`,
   `config/dotenv.py`, `config/hosts.py`, `broker/store.py`, `metadata/store.py`,
   `observability/__init__.py`, `observability/tracker.py`, `errors.py`, and `tables.py`, which
@@ -255,3 +256,15 @@ plan after a space, and every other public field must equal the profile's.
 | `.gitleaks.toml` | `.gitleaks.toml` | adapted: default rules only, as in `data-platform-core`; the lab's allowlist covers `.env` templates, which this repository does not have |
 | `pyproject.toml` | `python/pyproject.toml` | adapted: same Poetry, pytest, Ruff and mypy settings and the same `boto3`, `confluent-kafka`, `psycopg` (with `binary`), `DataExcept`, `pytest`, `ruff` and `mypy` constraints; new name, the core dependency, and the drivers as the optional `s3`, `kafka` and `postgresql` extras. Then `pymysql` (the lab's `>=1.1,<2.0`) as the `mysql` extra and `pyarrow` as the `parquet` extra; the lab has no direct pyarrow constraint and gets it through pyiceberg's `pyarrow` extra, which requires `>=17.0.0`, so that is the constraint here. Then `pymongo` (the lab's `>=4.10,<5.0`) as the `mongodb` extra. Then `duckdb` (the lab's `>=2.0.1,<3.0`, with its comment) as the `duckdb` extra, and `duckdb` with `pyarrow` (the same `>=17.0.0`) as the `motherduck` extra; the lab's `motherduck` and `analytics` extras hold `duckdb` only, because the lab always has pyarrow. Then `google-auth`, `google-cloud-bigquery`, `google-cloud-storage` and `google-cloud-pubsub` (the lab's constraints) as the `bigquery`, `gcs` and `pubsub` extras, each with google-auth. `bigquery` also holds `pyarrow` (the same `>=17.0.0`), a deliberate difference from the lab, whose `bigquery` extra has no pyarrow because the lab always has it through pyiceberg; `BigQueryAdapter.arrow` needs it. Then `google-cloud-firestore` (the lab's `>=2.20,<3.0`) with google-auth as the `firestore` extra, and the lab's `gcp` extra, google-auth with the BigQuery and Firestore libraries, which also holds `pyarrow` (the same `>=17.0.0`), for the same reason as `bigquery` and because the BigQuery publication writes Parquet |
 | `.github/workflows/ci.yml`, `README.md`, `CHANGELOG.md`, `PROVENANCE.md`, `poetry.lock` | - | new (`ci.yml` and the documents follow `data-platform-core` v0.1.0) |
+
+## 0.2.1 The licence
+
+Nothing was extracted. The code is that of `v0.2.0`: only the licence changed, to the PolyForm
+Noncommercial License 1.0.0 (pull request #22), with the version and the core pin, which moves to
+`v0.2.1` (`11ea047d36dc5c1bc38b3950cd68f2c1568b94e3`), the same code under the same licence.
+
+| File here | Treatment |
+|---|---|
+| `pyproject.toml`, `poetry.lock`, `src/data_platform_connectors/__init__.py` | version 0.2.1; core `v0.2.1` |
+| `tests/test_package.py` | the core pin it expects is `v0.2.1` |
+| `README.md`, `CHANGELOG.md`, `PROVENANCE.md` | the install examples, the 0.2.1 entry and this section |
