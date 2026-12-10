@@ -8,7 +8,9 @@ there unmodified.
 - Source repository: <https://github.com/DiogoRibeiro7/data-platform-lab>
 - Source commit: `d8ad4d5172dd04691b3c634fe0d9690c249b4dc3` (`main`, "Merge pull request #180
   from DiogoRibeiro7/refactor/parquet-row-reader", 2026-12-07)
-- Licence: MIT, with the source repository's copyright notice ([LICENSE](LICENSE))
+- Licence: MIT at extraction, with the source repository's copyright notice; the PolyForm
+  Noncommercial License 1.0.0 since 2026-12-10 ([LICENSE](LICENSE)). Releases up to and
+  including `v0.2.0` remain available under the MIT License.
 - Depends on: `data-platform-core` `v0.2.0`, whose 0.1.0 modules are unchanged. The lab modules
   this code imports from (`config/environment.py`, `config/errors.py`, `config/secrets.py`,
   `config/dotenv.py`, `config/hosts.py`, `broker/store.py`, `metadata/store.py`,
