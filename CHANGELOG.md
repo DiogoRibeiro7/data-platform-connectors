@@ -5,6 +5,15 @@ All notable changes to this package are recorded here. Versions follow semantic 
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-10
+
+### Changed
+
+- Licence: the PolyForm Noncommercial License 1.0.0 replaces the MIT License (see
+  [LICENSE](LICENSE)). The code is that of 0.2.0, which remains available under the MIT License.
+- Pin `data-platform-core` v0.2.1 (`11ea047d36dc5c1bc38b3950cd68f2c1568b94e3`): core's 0.2.0 code
+  under the same licence.
+
 ## [0.2.0] - 2026-12-07
 
 The provider registry and the documented provider profiles, the lab's Parquet row reader and
